@@ -4,37 +4,40 @@ Local two-way file, link, and clipboard transfer between a **Samsung Galaxy F54*
 
 ## Project Structure
 
-- `mac-app/` — Native AppKit `.app` (`Transfer.app`) built with `swiftc` (no full Xcode required). Owns the Node receiver lifecycle on-demand.
-- `mac-receiver/` — Node.js HTTPS/AOA/BLE receiver (`GET /health`, `POST /v1/pair`, `POST /v1/unpair`, `POST /v1/files`, `POST /v1/text`, `GET /v1/outbox`, `GET /v1/outbox/:id/download`, `POST /v1/outbox/:id/ack`) + `node:test` suite.
+- `mac-app/` — Native AppKit `.app` (`Transfer.app`) built with `swiftc` (no full Xcode required). Bundles and owns the Swift receiver (`TransferReceiver`) and native USB/BLE helpers on-demand with no Node runtime dependency.
+- `swift-receiver/` — SwiftPM + Hummingbird/SwiftNIO HTTPS/AOA/BLE receiver (`TransferReceiver`, `TransferReceiverCore`, `TransferReceiverSelfTest`) supporting >4 GiB transfers (10 GiB default per-file limit).
+- `mac-receiver/` — Legacy Node.js receiver baseline + `node:test` suite + C/Objective-C native helpers (`native/aoa-bridge.c`, `native/ble-peripheral.m`).
 - `android/` — Kotlin + Jetpack Compose + OkHttp Android app (`com.sathvik.transfer`) with pinned-fingerprint HTTPS, Android Keystore storage, QR pairing, Share Sheet, USB AOA, on-demand BLE text/links, and experimental BLE image transfer.
 - `PLAN.md` — Roadmap and verified hardware checks.
 
-## Runtime Dependencies (Mac)
+## Runtime & Build Dependencies (Mac)
 
-- **Node.js 20+** (built and tested with `v22.20.0`)
-- **Apple Command Line Tools** (`swiftc`, `clang`, `openssl`)
-- **libusb 1.0** (`brew install libusb`, used by `native/aoa-bridge`)
+- **macOS 14+** (Apple Silicon)
+- **Apple Command Line Tools** (`swift`, `swiftc`, `clang`, `openssl`) — no full Xcode required
+- **libusb 1.0** (`brew install libusb`, used by `aoa-bridge`)
+- **No Node.js runtime dependency** for `Transfer.app`
 
 ## 1. Build & Launch the Native Mac App
 
+One build command compiles `TransferReceiver` (SwiftPM release), `aoa-bridge`, `ble-peripheral`, and `TransferMacApp`, and bundles everything into `Transfer.app`:
+
 ```bash
-cd mac-receiver && npm install && cd ..
 ./mac-app/build.sh
 ```
 
 Output bundle:
 `mac-app/build/Transfer.app`
 
-Open `mac-app/build/Transfer.app` from **Finder** (no Terminal needed).
-- Opening `Transfer.app` starts its owned receiver (`8765` HTTPS, `8766` loopback UI/control, `--aoa`, `--ble`).
+Open `mac-app/build/Transfer.app` from **Finder** (no Terminal or Node needed).
+- Opening `Transfer.app` starts its owned `TransferReceiver` (`8765` HTTPS, `8766` loopback UI/control, `--aoa`, `--ble`).
 - Quitting or closing the main window stops only the app-owned receiver and its USB/BLE helpers.
 - If port `8765` or `8766` is already occupied, `Transfer.app` shows **Unavailable** with **Retry** and leaves the external process untouched.
 
-## 2. Run Mac Receiver Tests
+## 2. Run Swift Receiver Self-Tests
 
 ```bash
-cd mac-receiver
-node --test test/*.test.mjs
+cd swift-receiver
+swift run TransferReceiverSelfTest
 ```
 
 ## 3. Build & Install the Android App

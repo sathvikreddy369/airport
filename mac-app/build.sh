@@ -9,11 +9,8 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RES_DIR="$CONTENTS_DIR/Resources"
 
-NODE_BIN="${TRANSFER_NODE_BIN:-$(command -v node || true)}"
-if [[ -z "$NODE_BIN" ]]; then
-  echo "Error: node not found in PATH. Set TRANSFER_NODE_BIN=/path/to/node." >&2
-  exit 1
-fi
+echo "Building Swift receiver (TransferReceiver) in release mode..."
+(cd "$ROOT_DIR/swift-receiver" && swift build -c release --product TransferReceiver)
 
 echo "Compiling native Mac helpers (aoa-bridge, ble-peripheral)..."
 (cd "$ROOT_DIR/mac-receiver" && \
@@ -24,12 +21,21 @@ echo "Building $APP_NAME with swiftc..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
+cp "$ROOT_DIR/swift-receiver/.build/release/TransferReceiver" "$MACOS_DIR/TransferReceiver"
+cp "$ROOT_DIR/mac-receiver/native/aoa-bridge" "$MACOS_DIR/aoa-bridge"
+cp "$ROOT_DIR/mac-receiver/native/ble-peripheral" "$MACOS_DIR/ble-peripheral"
+chmod +x "$MACOS_DIR/TransferReceiver" "$MACOS_DIR/aoa-bridge" "$MACOS_DIR/ble-peripheral"
+
 swiftc -O \
   -framework AppKit \
   -framework CoreImage \
   -framework Foundation \
   "$ROOT_DIR/mac-app/Sources/main.swift" \
   -o "$MACOS_DIR/TransferMacApp"
+
+strip -x "$MACOS_DIR/TransferReceiver" "$MACOS_DIR/TransferMacApp" "$MACOS_DIR/aoa-bridge" "$MACOS_DIR/ble-peripheral"
+find "$APP_DIR" -name '.DS_Store' -delete
+find "$APP_DIR" -name '._*' -delete
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -45,21 +51,18 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.0</string>
+  <string>0.4.0</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>4</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>14.0</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>Transfer uses Bluetooth LE to receive small text and links from your paired Android phone.</string>
-  <key>TransferNodePath</key>
-  <string>$NODE_BIN</string>
-  <key>TransferReceiverDir</key>
-  <string>$ROOT_DIR/mac-receiver</string>
 </dict>
 </plist>
 EOF
 
+codesign --force --deep --sign - "$APP_DIR"
 echo "Built: $APP_DIR"

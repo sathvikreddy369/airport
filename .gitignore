@@ -12,6 +12,14 @@ mac-receiver/native/aoa-bridge
 mac-receiver/native/ble-peripheral
 npm-debug.log*
 
+# Swift Package Manager / Swift Receiver
+swift-receiver/.build/
+swift-receiver/.swiftpm/
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+
 # Mac AppKit bundle
 mac-app/build/
 

@@ -216,57 +216,43 @@ final class ReceiverController {
             if let saved = UserDefaults.standard.string(forKey: "receiveDir"), !saved.isEmpty {
                 return saved
             }
-            return (resolveReceiverDir() as NSString).appendingPathComponent("received")
+            let legacy = NSHomeDirectory() + "/Documents/projects/transfer/mac-receiver/received"
+            if FileManager.default.fileExists(atPath: legacy) {
+                return legacy
+            }
+            return (NSHomeDirectory() as NSString).appendingPathComponent("Downloads/Transfer")
         }
         set {
             UserDefaults.standard.set(newValue, forKey: "receiveDir")
         }
     }
 
-    func resolveNodeBinary() -> String? {
+    func resolveReceiverBinary() -> String? {
         var candidates: [String] = []
-        if let infoNode = Bundle.main.object(forInfoDictionaryKey: "TransferNodePath") as? String, !infoNode.isEmpty {
-            candidates.append(infoNode)
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path {
+            candidates.append("\(execDir)/TransferReceiver")
         }
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/node",
-            "/usr/local/bin/node",
-            "/usr/bin/node"
-        ])
-        let nvmDir = (NSHomeDirectory() as NSString).appendingPathComponent(".nvm/versions/node")
-        if let versions = try? FileManager.default.contentsOfDirectory(atPath: nvmDir) {
-            for v in versions.sorted().reversed() {
-                candidates.append("\(nvmDir)/\(v)/bin/node")
-            }
-        }
+        candidates.append(Bundle.main.bundlePath + "/Contents/Resources/TransferReceiver")
+        candidates.append(NSHomeDirectory() + "/Documents/projects/transfer/swift-receiver/.build/release/TransferReceiver")
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    func resolveReceiverDir() -> String {
-        if let infoDir = Bundle.main.object(forInfoDictionaryKey: "TransferReceiverDir") as? String,
-           FileManager.default.fileExists(atPath: "\(infoDir)/src/server.mjs") {
-            return infoDir
+    func resolveHelperBinary(_ name: String) -> String? {
+        var candidates: [String] = []
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path {
+            candidates.append("\(execDir)/\(name)")
         }
-        let bundled = Bundle.main.bundlePath + "/Contents/Resources/mac-receiver"
-        if FileManager.default.fileExists(atPath: "\(bundled)/src/server.mjs") {
-            return bundled
-        }
-        return NSHomeDirectory() + "/Documents/projects/transfer/mac-receiver"
+        candidates.append(Bundle.main.bundlePath + "/Contents/Resources/\(name)")
+        candidates.append(NSHomeDirectory() + "/Documents/projects/transfer/mac-receiver/native/\(name)")
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     func start() {
         stopOwnedProcess()
         updateState(.starting)
 
-        guard let nodePath = resolveNodeBinary() else {
-            updateState(.unavailable("Node.js binary not found. Install Node.js 20+ or rebuild Transfer.app."))
-            return
-        }
-
-        let receiverDir = resolveReceiverDir()
-        let serverScript = "\(receiverDir)/src/server.mjs"
-        guard FileManager.default.fileExists(atPath: serverScript) else {
-            updateState(.unavailable("Receiver script not found at \(serverScript)."))
+        guard let receiverPath = resolveReceiverBinary() else {
+            updateState(.unavailable("Bundled TransferReceiver binary not found. Rebuild Transfer.app."))
             return
         }
 
@@ -275,17 +261,23 @@ final class ReceiverController {
             return
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: nodePath)
-        proc.currentDirectoryURL = URL(fileURLWithPath: receiverDir)
-        proc.arguments = [
-            "src/server.mjs",
+        var args = [
             "--port", "\(receiverPort)",
             "--ui-port", "\(uiPort)",
             "--dir", receiveDir,
             "--aoa",
             "--ble"
         ]
+        if let aoaBin = resolveHelperBinary("aoa-bridge") {
+            args.append(contentsOf: ["--aoa-bin", aoaBin])
+        }
+        if let bleBin = resolveHelperBinary("ble-peripheral") {
+            args.append(contentsOf: ["--ble-bin", bleBin])
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: receiverPath)
+        proc.arguments = args
 
         let errPipe = Pipe()
         proc.standardError = errPipe
@@ -310,7 +302,7 @@ final class ReceiverController {
             try proc.run()
             ownedProcess = proc
         } catch {
-            updateState(.unavailable("Failed to launch Node receiver: \(error.localizedDescription)"))
+            updateState(.unavailable("Failed to launch Swift receiver: \(error.localizedDescription)"))
             return
         }
 
