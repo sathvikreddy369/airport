@@ -7,8 +7,7 @@
 | **Android Client** | `android/app/src/main/java/com/sathvik/transfer/` | Jetpack Compose UI (`MainActivity.kt`), upload queue (`TransferQueue.kt`), pinned HTTPS client (`TransferClient.kt`, `PinnedTls.kt`), USB AOA (`AoaTransport.kt`), BLE GATT (`BleTransport.kt`), Keystore pairing (`PairingStore.kt`), settings/themes (`AppSettingsStore.kt`, `Theme.kt`). |
 | **Mac AppKit UI** | `mac-app/Sources/main.swift` | Finder-launchable `Airport.app` (`TransferMacApp`). Owns the `TransferReceiver` child process, polls/streams `/api/state` and `/events`, manages drop zone, inbox/outbox UI, and settings. |
 | **Swift Receiver** | `swift-receiver/Sources/TransferReceiverCore/` | Hummingbird/SwiftNIO HTTPS server (`:8765`), loopback UI/control server (`127.0.0.1:8766`), TLS identity (`Identity.swift`), atomic file pipeline (`FilePipeline.swift`), JSON stores (`Stores.swift`), and helper adapters (`SubprocessAdapters.swift`). |
-| **Native Helpers** | `mac-receiver/native/` | `aoa-bridge.c` (`libusb-1.0` USB AOA host bridge, `TRN1` 64-bit framing) and `ble-peripheral.m` (CoreBluetooth GATT peripheral for text & `BLI1` images). |
-| **Legacy Baseline** | `mac-receiver/src/*.mjs`, `mac-receiver/test/*.test.mjs` | Original Node.js receiver kept in the repo for regression comparison and protocol tests; **not** bundled or executed by `Airport.app`. |
+| **Native Helpers** | `mac-app/native/` | `aoa-bridge.c` (`libusb-1.0` USB AOA host bridge, `TRN1` 64-bit framing) and `ble-peripheral.m` (CoreBluetooth GATT peripheral for text & `BLI1` images). |
 
 ---
 

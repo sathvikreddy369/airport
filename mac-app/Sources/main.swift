@@ -243,7 +243,7 @@ final class ReceiverController {
             candidates.append("\(execDir)/\(name)")
         }
         candidates.append(Bundle.main.bundlePath + "/Contents/Resources/\(name)")
-        candidates.append(NSHomeDirectory() + "/Documents/projects/transfer/mac-receiver/native/\(name)")
+        candidates.append(NSHomeDirectory() + "/Documents/projects/transfer/mac-app/native/\(name)")
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 

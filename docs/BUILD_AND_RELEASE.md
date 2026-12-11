@@ -6,7 +6,7 @@
 - **OS:** macOS 14+ (Apple Silicon)
 - **Tooling:** Apple Command Line Tools (`swift`, `swiftc`, `clang`, `openssl`, `strip`, `codesign`, `iconutil`, `sips`, `qlmanage`) — **full Xcode is not required**
 - **Libraries:** `libusb` (`brew install libusb`, headers/libs in `/opt/homebrew/include` and `/opt/homebrew/lib`)
-- **Runtime:** **No Node.js dependency** for `Airport.app` (Node 20+ is only needed if running the legacy `mac-receiver/test/*.test.mjs` suite)
+- **Runtime:** **No Node.js dependency** for `Airport.app`
 
 ### Android
 - **JDK:** Java 17

@@ -12,18 +12,17 @@ RES_DIR="$CONTENTS_DIR/Resources"
 echo "Building Swift receiver (TransferReceiver) in release mode..."
 (cd "$ROOT_DIR/swift-receiver" && swift build -c release --product TransferReceiver)
 
-echo "Compiling native Mac helpers (aoa-bridge, ble-peripheral)..."
-(cd "$ROOT_DIR/mac-receiver" && \
-  clang -O2 -Wall -Wextra -I/opt/homebrew/include -L/opt/homebrew/lib -lusb-1.0 native/aoa-bridge.c -o native/aoa-bridge && \
-  clang -O2 -fobjc-arc -Wall -Wextra -framework Foundation -framework CoreBluetooth native/ble-peripheral.m -o native/ble-peripheral)
-
 echo "Building $APP_NAME with swiftc..."
 rm -rf "$APP_DIR" "$BUILD_DIR/Transfer.app"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
+echo "Compiling native Mac helpers (aoa-bridge, ble-peripheral)..."
+clang -O2 -Wall -Wextra -I/opt/homebrew/include -L/opt/homebrew/lib -lusb-1.0 \
+  "$ROOT_DIR/mac-app/native/aoa-bridge.c" -o "$MACOS_DIR/aoa-bridge"
+clang -O2 -fobjc-arc -Wall -Wextra -framework Foundation -framework CoreBluetooth \
+  "$ROOT_DIR/mac-app/native/ble-peripheral.m" -o "$MACOS_DIR/ble-peripheral"
+
 cp "$ROOT_DIR/swift-receiver/.build/release/TransferReceiver" "$MACOS_DIR/TransferReceiver"
-cp "$ROOT_DIR/mac-receiver/native/aoa-bridge" "$MACOS_DIR/aoa-bridge"
-cp "$ROOT_DIR/mac-receiver/native/ble-peripheral" "$MACOS_DIR/ble-peripheral"
 chmod +x "$MACOS_DIR/TransferReceiver" "$MACOS_DIR/aoa-bridge" "$MACOS_DIR/ble-peripheral"
 if [[ -f "$ROOT_DIR/mac-app/Resources/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/mac-app/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
