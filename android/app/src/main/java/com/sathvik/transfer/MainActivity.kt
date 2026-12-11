@@ -1,0 +1,1176 @@
+package com.sathvik.transfer
+
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.text.format.Formatter
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private lateinit var queue: TransferQueue
+    private var pairedMacState = mutableStateOf<PairedMac?>(null)
+    private var themeState = mutableStateOf(ThemeSettings())
+    private var appSettingsState = mutableStateOf(AppSettings())
+    private var isShareModeState = mutableStateOf(false)
+    private var usbRefreshTick = mutableIntStateOf(0)
+
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            usbRefreshTick.intValue++
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        pairedMacState.value = PairingStore.load(applicationContext)
+        themeState.value = ThemeStore.load(applicationContext)
+        appSettingsState.value = AppSettingsStore.load(applicationContext)
+        queue = TransferQueue(
+            appContext = applicationContext,
+            getPairedMac = { pairedMacState.value },
+            getSettings = { appSettingsState.value },
+        )
+
+        val usbFilter = IntentFilter().apply {
+            addAction(AoaTransport.ACTION_USB_PERMISSION)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(usbReceiver, usbFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(usbReceiver, usbFilter)
+        }
+
+        handleIncomingIntent(intent)
+
+        setContent {
+            TransferTheme(settings = themeState.value) {
+                TransferScreen(
+                    pairedMac = pairedMacState.value,
+                    themeSettings = themeState.value,
+                    appSettings = appSettingsState.value,
+                    isShareMode = isShareModeState.value,
+                    usbRefreshTick = usbRefreshTick.intValue,
+                    onExitShareMode = { isShareModeState.value = false },
+                    onFinishActivity = { finish() },
+                    onThemeChanged = { updated ->
+                        ThemeStore.save(applicationContext, updated)
+                        themeState.value = updated
+                    },
+                    onAppSettingsChanged = { updated ->
+                        AppSettingsStore.save(applicationContext, updated)
+                        appSettingsState.value = updated
+                    },
+                    onPaired = { paired ->
+                        PairingStore.save(applicationContext, paired)
+                        pairedMacState.value = paired
+                    },
+                    onUpdateAddress = { host, port ->
+                        val current = pairedMacState.value ?: return@TransferScreen
+                        val updated = current.copy(host = host, port = port)
+                        PairingStore.save(applicationContext, updated)
+                        pairedMacState.value = updated
+                    },
+                    onUnpaired = {
+                        PairingStore.clear(applicationContext)
+                        pairedMacState.value = null
+                    },
+                    queue = queue,
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        unregisterReceiver(usbReceiver)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        usbRefreshTick.intValue++
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                isShareModeState.value = true
+                val streamUri = getParcelableUri(intent, Intent.EXTRA_STREAM)
+                if (streamUri != null) {
+                    queue.enqueueFiles(listOf(streamUri))
+                    return
+                }
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                if (!sharedText.isNullOrBlank()) {
+                    val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                    queue.enqueueText(sharedText, subject)
+                }
+            }
+
+            Intent.ACTION_SEND_MULTIPLE -> {
+                isShareModeState.value = true
+                val uris = getParcelableUriList(intent)
+                if (uris.isNotEmpty()) {
+                    queue.enqueueFiles(uris)
+                }
+            }
+
+            else -> {
+                isShareModeState.value = false
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUri(intent: Intent, key: String): Uri? {
+        val direct = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(key, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(key)
+        }
+        if (direct != null) return direct
+        val clip = intent.clipData
+        if (clip != null && clip.itemCount > 0) {
+            return clip.getItemAt(0).uri
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUriList(intent: Intent): List<Uri> {
+        val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+        }
+        if (!list.isNullOrEmpty()) return list
+
+        val clip = intent.clipData ?: return emptyList()
+        return (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TransferScreen(
+    pairedMac: PairedMac?,
+    themeSettings: ThemeSettings,
+    appSettings: AppSettings,
+    isShareMode: Boolean,
+    usbRefreshTick: Int,
+    onExitShareMode: () -> Unit,
+    onFinishActivity: () -> Unit,
+    onThemeChanged: (ThemeSettings) -> Unit,
+    onAppSettingsChanged: (AppSettings) -> Unit,
+    onPaired: (PairedMac) -> Unit,
+    onUpdateAddress: (host: String, port: Int) -> Unit,
+    onUnpaired: () -> Unit,
+    queue: TransferQueue,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val queueItems by queue.items.collectAsState()
+
+    var pairUriInput by remember { mutableStateOf("") }
+    var isPairing by remember { mutableStateOf(false) }
+    var pairError by remember { mutableStateOf<String?>(null) }
+
+    var isTestingHealth by remember { mutableStateOf(false) }
+    var healthStatus by remember { mutableStateOf<String?>(null) }
+    var healthIsError by remember { mutableStateOf(false) }
+
+    var outboxItems by remember { mutableStateOf<List<MacOutboxItem>>(emptyList()) }
+    var isLoadingOutbox by remember { mutableStateOf(false) }
+    var outboxError by remember { mutableStateOf<String?>(null) }
+    var failedDownloadIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var downloadingId by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+
+    var showAddressDialog by remember { mutableStateOf(false) }
+    var showTextDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var reselectTargetId by remember { mutableStateOf<String?>(null) }
+    var pendingSaveItem by remember { mutableStateOf<MacOutboxItem?>(null) }
+
+    fun startOutboxDownload(item: MacOutboxItem, explicitUri: Uri?) {
+        val currentPaired = pairedMac ?: return
+        downloadingId = item.id
+        downloadProgress = 0L to item.bytes
+        outboxError = null
+        scope.launch {
+            TransferClient.downloadOutboxFile(
+                context = context,
+                paired = currentPaired,
+                item = item,
+                saveDestination = appSettings.saveDestination,
+                explicitTargetUri = explicitUri,
+                onProgress = { r, t -> downloadProgress = r to t }
+            ).onSuccess { savedName ->
+                failedDownloadIds = failedDownloadIds - item.id
+                Toast.makeText(
+                    context,
+                    if (explicitUri != null) "Saved $savedName" else "Saved $savedName to ${appSettings.saveDestination.label}",
+                    Toast.LENGTH_SHORT
+                ).show()
+                TransferClient.fetchOutbox(currentPaired).onSuccess { outboxItems = it }
+            }.onFailure { err ->
+                failedDownloadIds = failedDownloadIds + item.id
+                outboxError = "Transfer failed: ${err.message ?: "Download failed"}"
+            }
+            downloadingId = null
+            downloadProgress = null
+        }
+    }
+
+    val createDocLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val item = pendingSaveItem
+        pendingSaveItem = null
+        if (uri != null && item != null) {
+            startOutboxDownload(item, uri)
+        }
+    }
+
+    fun performPair(rawUri: String) {
+        val payload = TransferClient.parsePairingUri(rawUri)
+        if (payload == null) {
+            pairError = "Invalid pairing QR/URI. Expected transfer://pair?host=...&port=...&fp=...&secret=..."
+            return
+        }
+        isPairing = true
+        pairError = null
+        scope.launch {
+            TransferClient.pair(payload)
+                .onSuccess { paired ->
+                    onPaired(paired)
+                    pairUriInput = ""
+                }
+                .onFailure { err ->
+                    pairError = err.message ?: "Pairing failed"
+                }
+            isPairing = false
+        }
+    }
+
+    val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (!contents.isNullOrBlank()) performPair(contents)
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) queue.enqueueFiles(uris)
+    }
+
+    val reselectPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val target = reselectTargetId
+        reselectTargetId = null
+        if (uri != null && target != null) {
+            queue.replaceFileAndRetry(target, uri)
+        }
+    }
+
+    var pendingBleText by remember { mutableStateOf<String?>(null) }
+    var bleStatus by remember { mutableStateOf<String?>(null) }
+    var bleIsError by remember { mutableStateOf(false) }
+
+    fun sendViaBleNow(text: String) {
+        val currentPaired = pairedMac ?: return
+        bleStatus = "Scanning & sending via BLE…"
+        bleIsError = false
+        scope.launch {
+            BleTransport.sendText(context, currentPaired, text)
+                .onSuccess { bytes ->
+                    bleIsError = false
+                    bleStatus = "Received via BLE ($bytes bytes)"
+                }
+                .onFailure { err ->
+                    bleIsError = true
+                    bleStatus = "Transfer failed: ${err.message ?: "BLE send failed"}"
+                }
+        }
+    }
+
+    val blePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val ok = grants.values.all { it }
+        val text = pendingBleText
+        pendingBleText = null
+        if (ok && text != null) {
+            sendViaBleNow(text)
+        } else if (!ok) {
+            bleIsError = true
+            bleStatus = "Bluetooth permissions are required for BLE transfer."
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text(if (isShareMode) "Send to Mac" else "Transfer") },
+                actions = {
+                    TextButton(onClick = { showSettingsDialog = true }) {
+                        Text("Settings")
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                )
+            )
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (pairedMac == null) {
+                item {
+                    SurfaceCard {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("Pair with your Mac", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Open Transfer.app on your Mac, open Settings… → New Pairing QR, then scan below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = {
+                                    val opts = ScanOptions().apply {
+                                        setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                        setPrompt("Scan Mac Pairing QR")
+                                        setBeepEnabled(false)
+                                        setOrientationLocked(false)
+                                    }
+                                    qrLauncher.launch(opts)
+                                },
+                                enabled = !isPairing,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (isPairing) "Pairing…" else "Scan Pairing QR")
+                            }
+                            OutlinedTextField(
+                                value = pairUriInput,
+                                onValueChange = { pairUriInput = it },
+                                label = { Text("Or paste pairing URI") },
+                                placeholder = { Text("transfer://pair?...") },
+                                singleLine = true,
+                                enabled = !isPairing,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedButton(
+                                onClick = { performPair(pairUriInput) },
+                                enabled = !isPairing && pairUriInput.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Pair with URI")
+                            }
+                            if (pairError != null) {
+                                StatusBanner(text = pairError!!, isError = true)
+                            }
+                        }
+                    }
+                }
+            } else if (isShareMode) {
+                // Compact Share-Sheet Progress Screen
+                item {
+                    val usbAcc = remember(usbRefreshTick) { AoaTransport.findAccessory(context) }
+                    val usbReady = remember(usbRefreshTick, usbAcc) {
+                        usbAcc != null && AoaTransport.hasPermission(context, usbAcc)
+                    }
+                    SurfaceCard {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF22C55E))
+                                )
+                                Text(
+                                    text = "Destination: ${pairedMac.host}:${pairedMac.port}",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                            }
+                            Text(
+                                text = if (usbReady) "Connection: USB AOA (ready)" else "Connection: Wi-Fi HTTPS",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onExitShareMode,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Open App")
+                                }
+                                Button(
+                                    onClick = onFinishActivity,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Done")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Full Main Screen
+                item {
+                    val usbAcc = remember(usbRefreshTick) { AoaTransport.findAccessory(context) }
+                    val usbPermitted = remember(usbRefreshTick, usbAcc) {
+                        usbAcc != null && AoaTransport.hasPermission(context, usbAcc)
+                    }
+                    SurfaceCard {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF22C55E))
+                                )
+                                Text(
+                                    text = "Paired Mac · ${pairedMac.host}:${pairedMac.port}",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                            }
+                            Text(
+                                text = "TLS SHA-256: ${pairedMac.fingerprint256.take(16)}…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (usbAcc != null) {
+                                StatusBanner(
+                                    text = if (usbPermitted) {
+                                        "USB Wired (AOA) ready — files will use USB"
+                                    } else {
+                                        "USB AOA host detected — grant USB permission"
+                                    },
+                                    isError = !usbPermitted
+                                )
+                                if (!usbPermitted) {
+                                    OutlinedButton(
+                                        onClick = { AoaTransport.requestPermission(context, usbAcc) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Grant USB Permission")
+                                    }
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        isTestingHealth = true
+                                        healthStatus = null
+                                        scope.launch {
+                                            TransferClient.testHealth(pairedMac)
+                                                .onSuccess { info ->
+                                                    healthIsError = false
+                                                    healthStatus = "Connected (${info.mode})"
+                                                }
+                                                .onFailure { err ->
+                                                    healthIsError = true
+                                                    healthStatus = err.message ?: "Connection failed"
+                                                }
+                                            isTestingHealth = false
+                                        }
+                                    },
+                                    enabled = !isTestingHealth,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (isTestingHealth) "Testing…" else "Test")
+                                }
+                                OutlinedButton(
+                                    onClick = { showAddressDialog = true },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Address")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            TransferClient.unpair(pairedMac)
+                                            healthStatus = null
+                                            onUnpaired()
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Unpair")
+                                }
+                            }
+                            if (healthStatus != null) {
+                                StatusBanner(text = healthStatus!!, isError = healthIsError)
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Button(
+                                onClick = { filePicker.launch(arrayOf("*/*")) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Send files")
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val clipText = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                    if (clipText.isNullOrBlank()) {
+                                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        queue.enqueueText(clipText)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Paste & send")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { showTextDialog = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Send text or link (Wi-Fi / USB / BLE)")
+                        }
+                        if (bleStatus != null) {
+                            StatusBanner(text = bleStatus!!, isError = bleIsError)
+                        }
+                    }
+                }
+
+                item {
+                    SurfaceCard {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("From Mac", style = MaterialTheme.typography.titleSmall)
+                                TextButton(
+                                    onClick = {
+                                        isLoadingOutbox = true
+                                        outboxError = null
+                                        scope.launch {
+                                            TransferClient.fetchOutbox(pairedMac)
+                                                .onSuccess { outboxItems = it }
+                                                .onFailure { outboxError = it.message ?: "Failed to fetch" }
+                                            isLoadingOutbox = false
+                                        }
+                                    },
+                                    enabled = !isLoadingOutbox
+                                ) {
+                                    Text(if (isLoadingOutbox) "Checking…" else "Check Mac")
+                                }
+                            }
+                            if (outboxError != null) {
+                                StatusBanner(text = outboxError!!, isError = true)
+                            }
+                            if (outboxItems.isEmpty()) {
+                                Text(
+                                    text = "Tap Check Mac to pull files or text queued on your Mac.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                outboxItems.forEach { item ->
+                                    Row(
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(
+                                                text = item.filename ?: item.text.orEmpty(),
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                            Text(
+                                                text = if (item.type == "file") {
+                                                    Formatter.formatFileSize(context, item.bytes)
+                                                } else {
+                                                    "Text / Link"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (downloadingId == item.id && downloadProgress != null) {
+                                                val (rec, tot) = downloadProgress!!
+                                                val frac = if (tot > 0) (rec.toFloat() / tot).coerceIn(0f, 1f) else 0f
+                                                LinearProgressIndicator(
+                                                    progress = { frac },
+                                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                                                )
+                                            }
+                                        }
+                                        if (item.type == "file") {
+                                            val failedBefore = failedDownloadIds.contains(item.id)
+                                            OutlinedButton(
+                                                onClick = {
+                                                    if (appSettings.saveDestination == SaveDestination.AskEveryTime) {
+                                                        pendingSaveItem = item
+                                                        createDocLauncher.launch(item.filename ?: "mac-file")
+                                                    } else {
+                                                        startOutboxDownload(item, null)
+                                                    }
+                                                },
+                                                enabled = downloadingId == null
+                                            ) {
+                                                Text(
+                                                    when {
+                                                        downloadingId == item.id -> "Saving…"
+                                                        failedBefore -> "Download Again"
+                                                        else -> "Download"
+                                                    }
+                                                )
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    cb.setPrimaryClip(ClipData.newPlainText("Transfer", item.text.orEmpty()))
+                                                    Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                                    scope.launch {
+                                                        TransferClient.ackOutboxItem(pairedMac, item.id)
+                                                        TransferClient.fetchOutbox(pairedMac).onSuccess { outboxItems = it }
+                                                    }
+                                                }
+                                            ) {
+                                                Text("Copy")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (queueItems.isNotEmpty()) {
+                val hasFailed = queueItems.any { it.status == QueueStatus.Failed && !it.accessLost }
+                item {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Transfers (${queueItems.size})", style = MaterialTheme.typography.titleMedium)
+                        Row {
+                            if (hasFailed) {
+                                TextButton(onClick = { queue.retryAllFailed() }) {
+                                    Text("Retry Failed")
+                                }
+                            }
+                            TextButton(onClick = { queue.clearFinished() }) {
+                                Text("Clear done")
+                            }
+                        }
+                    }
+                }
+
+                items(queueItems, key = { it.id }) { item ->
+                    QueueItemCard(
+                        item = item,
+                        onCancel = { queue.cancel(item.id) },
+                        onRetry = { queue.retry(item.id) },
+                        onReselect = {
+                            reselectTargetId = item.id
+                            reselectPicker.launch(arrayOf("*/*"))
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showAddressDialog && pairedMac != null) {
+        AddressEditDialog(
+            initialHost = pairedMac.host,
+            initialPort = pairedMac.port,
+            onDismiss = { showAddressDialog = false },
+            onSave = { host, port ->
+                onUpdateAddress(host, port)
+                healthStatus = null
+                showAddressDialog = false
+            }
+        )
+    }
+
+    if (showTextDialog) {
+        SendTextDialog(
+            onDismiss = { showTextDialog = false },
+            onSend = { text ->
+                queue.enqueueText(text)
+                showTextDialog = false
+            },
+            onSendBle = { text ->
+                showTextDialog = false
+                val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+                } else {
+                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
+                val allGranted = perms.all {
+                    ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+                }
+                if (allGranted) {
+                    sendViaBleNow(text)
+                } else {
+                    pendingBleText = text
+                    blePermLauncher.launch(perms)
+                }
+            }
+        )
+    }
+
+    if (showSettingsDialog) {
+        SettingsDialog(
+            themeSettings = themeSettings,
+            appSettings = appSettings,
+            pairedMac = pairedMac,
+            onThemeChanged = onThemeChanged,
+            onAppSettingsChanged = onAppSettingsChanged,
+            onEditAddress = {
+                showSettingsDialog = false
+                showAddressDialog = true
+            },
+            onUnpair = {
+                val current = pairedMac
+                showSettingsDialog = false
+                if (current != null) {
+                    scope.launch {
+                        TransferClient.unpair(current)
+                        onUnpaired()
+                    }
+                }
+            },
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun SurfaceCard(content: @Composable () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        modifier = Modifier.fillMaxWidth(),
+        content = { content() }
+    )
+}
+
+@Composable
+private fun QueueItemCard(
+    item: QueueItem,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    onReselect: () -> Unit,
+) {
+    val context = LocalContext.current
+    SurfaceCard {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(text = item.displayTitle, style = MaterialTheme.typography.titleSmall)
+            val statusLabel = when (item.status) {
+                QueueStatus.Queued -> "Queued"
+                QueueStatus.Sending -> "Sending…"
+                QueueStatus.Sent -> "Completed"
+                QueueStatus.Failed -> "Failed"
+                QueueStatus.Cancelled -> "Cancelled"
+            }
+            Text(
+                text = statusLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = when (item.status) {
+                    QueueStatus.Failed -> MaterialTheme.colorScheme.error
+                    QueueStatus.Sent -> Color(0xFF22C55E)
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+
+            if (item.status == QueueStatus.Sending) {
+                val total = item.totalBytes
+                if (total != null && total > 0L) {
+                    val progress = (item.bytesSent.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = "${Formatter.formatFileSize(context, item.bytesSent)} / ${Formatter.formatFileSize(context, total)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            if (item.detail != null) {
+                Text(
+                    text = item.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (item.status == QueueStatus.Failed) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (item.status == QueueStatus.Queued || item.status == QueueStatus.Sending) {
+                    OutlinedButton(onClick = onCancel) { Text("Cancel") }
+                }
+                if (item.status == QueueStatus.Failed || item.status == QueueStatus.Cancelled) {
+                    if (item.accessLost) {
+                        OutlinedButton(onClick = onReselect) { Text("Select File Again") }
+                    } else {
+                        OutlinedButton(onClick = onRetry) { Text("Send Again") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsDialog(
+    themeSettings: ThemeSettings,
+    appSettings: AppSettings,
+    pairedMac: PairedMac?,
+    onThemeChanged: (ThemeSettings) -> Unit,
+    onAppSettingsChanged: (AppSettings) -> Unit,
+    onEditAddress: () -> Unit,
+    onUnpair: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        onDismissRequest = onDismiss,
+        title = { Text("Settings") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Appearance", style = MaterialTheme.typography.titleSmall)
+                ThemeMode.entries.forEach { mode ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        RadioButton(
+                            selected = themeSettings.mode == mode,
+                            onClick = { onThemeChanged(themeSettings.copy(mode = mode)) }
+                        )
+                        Text(mode.name, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("AMOLED black", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "True black background in dark mode",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = themeSettings.amoledBlack,
+                        onCheckedChange = { onThemeChanged(themeSettings.copy(amoledBlack = it)) }
+                    )
+                }
+
+                Text("Where to save Mac files", style = MaterialTheme.typography.titleSmall)
+                SaveDestination.entries.forEach { dest ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        RadioButton(
+                            selected = appSettings.saveDestination == dest,
+                            onClick = { onAppSettingsChanged(appSettings.copy(saveDestination = dest)) }
+                        )
+                        Text(dest.label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
+                Text("Transfers", style = MaterialTheme.typography.titleSmall)
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Prefer USB (AOA)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Use wired USB when connected",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = appSettings.preferUsbAoa,
+                        onCheckedChange = { onAppSettingsChanged(appSettings.copy(preferUsbAoa = it)) }
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-clear completed", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Remove sent files from queue automatically",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = appSettings.autoClearCompleted,
+                        onCheckedChange = { onAppSettingsChanged(appSettings.copy(autoClearCompleted = it)) }
+                    )
+                }
+
+                if (pairedMac != null) {
+                    Text("Paired Mac", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "${pairedMac.host}:${pairedMac.port}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onEditAddress) { Text("Edit Address") }
+                        OutlinedButton(onClick = onUnpair) { Text("Unpair") }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
+private fun AddressEditDialog(
+    initialHost: String,
+    initialPort: Int,
+    onDismiss: () -> Unit,
+    onSave: (String, Int) -> Unit,
+) {
+    var host by remember { mutableStateOf(initialHost) }
+    var portStr by remember { mutableStateOf(initialPort.toString()) }
+
+    AlertDialog(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        onDismissRequest = onDismiss,
+        title = { Text("Mac Address") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it },
+                    label = { Text("Host / IP") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = portStr,
+                    onValueChange = { portStr = it },
+                    label = { Text("Port") },
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: initialPort
+                    if (host.isNotBlank()) onSave(host.trim(), port)
+                }
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun SendTextDialog(
+    onDismiss: () -> Unit,
+    onSend: (String) -> Unit,
+    onSendBle: (String) -> Unit,
+) {
+    var text by remember { mutableStateOf("") }
+    AlertDialog(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        onDismissRequest = onDismiss,
+        title = { Text("Send Text or Link") },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                label = { Text("Text or URL") },
+                minLines = 3,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = { if (text.isNotBlank()) onSendBle(text) }
+                ) { Text("Send BLE") }
+                TextButton(
+                    onClick = { if (text.isNotBlank()) onSend(text) }
+                ) { Text("Send") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun StatusBanner(text: String, isError: Boolean) {
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isError) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                MaterialTheme.colorScheme.primaryContainer
+            }
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(
+            text = text,
+            color = if (isError) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            },
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(10.dp)
+        )
+    }
+}

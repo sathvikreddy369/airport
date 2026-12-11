@@ -1,0 +1,43 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~
+
+# Node.js / Mac Receiver
+mac-receiver/node_modules/
+mac-receiver/received/
+mac-receiver/native/aoa-bridge
+mac-receiver/native/ble-peripheral
+npm-debug.log*
+
+# Mac AppKit bundle
+mac-app/build/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+
+# Prototypes
+prototypes/aoa-usb/mac-aoa-host
+prototypes/aoa-usb/android-aoa/.gradle/
+prototypes/aoa-usb/android-aoa/build/
+prototypes/aoa-usb/android-aoa/app/build/
+prototypes/aoa-usb/android-aoa/local.properties
+*.bin
+
+# Runtime identity, tokens, and state
+.transfer-mac/
+*.pem
+*.key
+ui-token
