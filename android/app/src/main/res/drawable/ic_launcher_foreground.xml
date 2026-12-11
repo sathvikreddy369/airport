@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <!-- Subtle Runway Centerline Dashes (scaled inside adaptive safe zone) -->
+    <path android:fillColor="#334155" android:pathData="M504,230h16v64h-16z" />
+    <path android:fillColor="#334155" android:pathData="M504,334h16v64h-16z" />
+    <path android:fillColor="#334155" android:pathData="M504,626h16v64h-16z" />
+    <path android:fillColor="#334155" android:pathData="M504,730h16v64h-16z" />
+
+    <!-- Upper-Right Sky-Blue Jet Arrow -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M348,488 L676,318 L562,566 L512,460 Z" />
+
+    <!-- Lower-Left White Jet Arrow -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M676,536 L348,706 L462,458 L512,564 Z" />
+</vector>

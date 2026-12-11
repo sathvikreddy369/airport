@@ -1,57 +1,119 @@
-# Transfer (Daily-Use Mac `.app` + Android App)
+<p align="center">
+  <img src="assets/airport-logo.svg" alt="Airport logo — obsidian squircle with runway centerline and opposing sky-blue and white jet arrows" width="96" height="96" />
+</p>
 
-Local two-way file, link, and clipboard transfer between a **Samsung Galaxy F54** and an **Apple Silicon MacBook Air M4**.
+<h1 align="center">Airport</h1>
 
-## Project Structure
+<p align="center">
+  Local-only, two-way file, link, and clipboard transfer between Android and macOS.<br />
+  USB AOA (wired) · Pinned local HTTPS (hotspot / Wi-Fi) · Bluetooth LE (text &amp; links)
+</p>
 
-- `mac-app/` — Native AppKit `.app` (`Transfer.app`) built with `swiftc` (no full Xcode required). Bundles and owns the Swift receiver (`TransferReceiver`) and native USB/BLE helpers on-demand with no Node runtime dependency.
-- `swift-receiver/` — SwiftPM + Hummingbird/SwiftNIO HTTPS/AOA/BLE receiver (`TransferReceiver`, `TransferReceiverCore`, `TransferReceiverSelfTest`) supporting >4 GiB transfers (10 GiB default per-file limit).
-- `mac-receiver/` — Legacy Node.js receiver baseline + `node:test` suite + C/Objective-C native helpers (`native/aoa-bridge.c`, `native/ble-peripheral.m`).
-- `android/` — Kotlin + Jetpack Compose + OkHttp Android app (`com.sathvik.transfer`) with pinned-fingerprint HTTPS, Android Keystore storage, QR pairing, Share Sheet, USB AOA, on-demand BLE text/links, and experimental BLE image transfer.
-- `PLAN.md` — Roadmap and verified hardware checks.
+---
 
-## Runtime & Build Dependencies (Mac)
+**Airport** transfers files, text, and links directly between an Android phone and a Mac without cloud relays, accounts, or telemetry. The Mac app (`Airport.app`) runs **on demand**—open it when you want to transfer, quit it when you are done—and all traffic stays strictly between your two devices.
 
-- **macOS 14+** (Apple Silicon)
-- **Apple Command Line Tools** (`swift`, `swiftc`, `clang`, `openssl`) — no full Xcode required
-- **libusb 1.0** (`brew install libusb`, used by `aoa-bridge`)
-- **No Node.js runtime dependency** for `Transfer.app`
+> **Tested hardware:** Android device (`arm64`) and Apple Silicon Mac (`macOS 14+`).
 
-## 1. Build & Launch the Native Mac App
+---
 
-One build command compiles `TransferReceiver` (SwiftPM release), `aoa-bridge`, `ble-peripheral`, and `TransferMacApp`, and bundles everything into `Transfer.app`:
+## Screenshots
 
-```bash
-./mac-app/build.sh
+<table>
+  <tr>
+    <td align="center" width="64%">
+      <img src="docs/images/mac-airport.png" alt="Airport Mac app showing Ready to receive status, USB and BLE running, drop zone, and incoming history" width="100%" /><br />
+      <sub><strong>1. Mac (`Airport.app`):</strong> On-demand receiver showing <em>Ready to receive</em>, file drop zone, <em>Choose Files…</em>, and <em>Send Clipboard</em> (IP and device label redacted).</sub>
+    </td>
+    <td align="center" width="36%">
+      <img src="docs/images/android-main.png" alt="Airport Android app in AMOLED black showing Mac Paired, USB Ready, Send to Mac, and From Mac" width="100%" /><br />
+      <sub><strong>2. Android (`Airport`):</strong> Paired status (<em>USB Ready</em>), <em>Send to Mac</em> actions, and <em>From Mac</em> outbox pull (IP and TLS fingerprint redacted).</sub>
+    </td>
+  </tr>
+</table>
+
+## How Transfers Flow
+
+```mermaid
+flowchart LR
+    A["Android Share / Picker"] -->|"USB AOA (wired) or Pinned HTTPS"| B["Airport.app (Ready to receive)"]
+    A -->|"BLE (text/links when offline)"| B
+    B -->|"Auto-copy enabled"| C["Mac Clipboard (⌘V ready)"]
+    B -->|"File saved atomically"| D["Finder (Reveal in Finder)"]
+    E["Mac Drop / Choose Files / Send Clipboard"] -->|"Waiting for phone"| F["Mac Outbox"]
+    F -->|"Android: Check Mac → Download / Copy → ACK"| G["Delivered"]
 ```
 
-Output bundle:
-`mac-app/build/Transfer.app`
+---
 
-Open `mac-app/build/Transfer.app` from **Finder** (no Terminal or Node needed).
-- Opening `Transfer.app` starts its owned `TransferReceiver` (`8765` HTTPS, `8766` loopback UI/control, `--aoa`, `--ble`).
-- Quitting or closing the main window stops only the app-owned receiver and its USB/BLE helpers.
-- If port `8765` or `8766` is already occupied, `Transfer.app` shows **Unavailable** with **Retry** and leaves the external process untouched.
+## Quick Start
 
-## 2. Run Swift Receiver Self-Tests
+1. **Build the Mac app** (requires Apple Command Line Tools and `brew install libusb`; no full Xcode or Node.js required):
+   ```bash
+   ./mac-app/build.sh
+   ```
+   Output: `mac-app/build/Airport.app` (ad-hoc signed for local use; see [Build and Release](docs/BUILD_AND_RELEASE.md)).
+2. **Build and install the Android debug APK** (no prebuilt GitHub Releases exist; `app-release-unsigned.apk` requires a signing key before installation):
+   ```bash
+   cd android
+   ./gradlew assembleDebug
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
+3. **Open Airport on Mac:** Double-click `mac-app/build/Airport.app` in Finder and wait for **Ready to receive**.
+4. **Pair your phone:** In `Airport.app`, open **Settings… → New Pairing QR**. On Android, open **Airport**, tap **Scan Pairing QR**, and scan the code.
+5. **Send your first file:** On Android, tap **Send files** (or use Android **Share → Airport**) and pick a dummy file. On Mac, click **Reveal in Finder** (or **Save…**).
 
-```bash
-cd swift-receiver
-swift run TransferReceiverSelfTest
-```
+---
 
-## 3. Build & Install the Android App
+## Usage Walkthroughs
 
-```bash
-cd android
-./gradlew assembleDebug assembleRelease
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
+### Send a file from Android over USB (Wi-Fi off)
+1. Open `Airport.app` on your Mac and wait for **Ready to receive**.
+2. Connect your phone with a data-capable USB-C cable and grant the Android USB accessory prompt if shown.
+3. On Android, tap **Send files** (or **Share → Airport**). Airport automatically uses **USB AOA** when wired and permitted, showing `Delivered via USB`.
 
-## 4. Real-Device Verification Checklist
+### Send both ways over hotspot HTTPS
+1. Connect your Mac to your phone's hotspot (or the same local Wi-Fi network) and open `Airport.app`.
+2. **Phone → Mac:** Tap **Send files** or **Share → Airport** on Android. If your Mac's LAN IP changed, tap **Address** in **Mac Paired** to update it without re-pairing.
+3. **Mac → Phone:** Drag files into `Airport.app` or click **Choose Files…**.
 
-1. **App lifecycle & persistence:** Quit any terminal receiver on `8765`/`8766`, open `mac-app/build/Transfer.app` from Finder, transfer a file, quit (`⌘Q`), verify `lsof -nP -iTCP:8765` is empty, then relaunch and confirm pairing & queued outbox items remain.
-2. **Paste-ready text:** Share a link/text from Android → Mac, paste with `⌘V` into another Mac app, then disable **Auto-copy incoming text** in **Settings…** and verify **Copy** still works.
-3. **Mac → Phone:** Drop a file or click **Send Clipboard** in `Transfer.app` (shows **Waiting for phone**), then tap **Check Mac** → **Save** / **Copy** on the F54 (Mac updates to **Delivered**).
-4. **Unreachable & conflict checks:** Send while `Transfer.app` is closed (shows *“Can’t reach your Mac. Open or wake the Mac app, then tap Retry.”*), open `Transfer.app`, tap **Retry**. Also test quitting during an active upload (**Keep Open** / **Quit and Cancel**) and starting with port `8765` occupied.
-5. **Experimental BLE images (Wi-Fi off, no cable):** Tap **Send Image via Bluetooth (Exp. ≤1.5 MB)** on F54 with ~50 KB, ~250 KB, and ~1 MB images and verify elapsed time and byte-for-byte integrity.
+### Send a link ready for `⌘V` on the Mac
+1. Ensure `Airport.app` is open (**Auto-copy incoming text** is enabled by default in **Settings…**).
+2. On Android, tap **Paste & send**, **Compose text or link**, or **Share → Airport** from a browser.
+3. Once authenticated delivery finishes, paste immediately on the Mac with `⌘V` (or use the inbox row's **Copy** button if auto-copy is disabled).
+
+### Mac → Android (**From Mac**)
+1. Drop files into `Airport.app`, click **Choose Files…**, or click **Send Clipboard**. The item appears on Mac as **Waiting for phone**.
+2. On Android, open **Airport** and tap **Check Mac** in the **From Mac** card.
+3. Tap **Download** (or **Copy** for text). Once Android finishes saving and sends `POST /v1/outbox/{id}/ack`, the Mac item updates to **Delivered**.
+
+### When the Mac app must be open & retrying failures
+- `Airport.app` must be open (and the Mac awake, or locked-but-awake for BLE text) to receive transfers or serve **From Mac**.
+- Failed or cancelled transfers delete partial temporary data and reset to **Send Again** / **Download Again** from byte `0` (or **Select File Again** if Android lost URI permission).
+
+---
+
+## Transport Matrix
+
+| Transport | Direction | Supported Data | Prerequisites | Configured Limit | Tested / Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **USB AOA** | Phone → Mac | Files, UTF-8 text/links | Data USB-C cable, USB permission on Android, `libusb` on Mac | `10 GiB` / file (`1 MiB` text) | Verified on Android ↔ Mac with a 50 MB PDF on earlier baseline; **Mac → Phone over USB is not implemented**. |
+| **Pinned HTTPS** | Phone ↔ Mac | Files, UTF-8 text/links | Mac & phone on hotspot/LAN, QR pairing | `10 GiB` / file (4 concurrent uploads) | Loopback Swift benchmark: **4.10 GiB** (`4,404,019,200` B) at **537.1 MB/s**, **26.1 MB** peak RSS, SHA-256 matched (`0` partials). *Loopback HTTPS speed is not phone-to-Mac Wi-Fi speed.* |
+| **Bluetooth LE** | Phone → Mac | UTF-8 text/links | Bluetooth enabled, Mac awake or locked-awake | `1 MiB` text | Verified on Android ↔ Mac while locked & awake; fails when Mac sleeps. |
+| **BLE Images *(Experimental)*** | Phone → Mac | Small images (`BLI1`) | Bluetooth enabled, explicit manual send | `1.5 MiB` (`1,500,000` B) | Verified in Swift/Node protocol tests; too slow in practice compared to USB or HTTPS. |
+
+---
+
+## Documentation & Troubleshooting
+
+- [Architecture & Protocol](docs/ARCHITECTURE.md) — Component layout, Mac → Android outbox flow, framing (`TRN1`/`BLI1`), and legacy Node baseline.
+- [Build & Release](docs/BUILD_AND_RELEASE.md) — Prerequisites, build artifacts, signing differences, and release smoke tests.
+- [Security & Storage](docs/SECURITY_AND_STORAGE.md) — Pairing, TLS pinning, App Lock, storage paths, cleanup controls, and resetting pairing.
+- [Changelog](CHANGELOG.md) — Unreleased changes in this repository.
+
+### Troubleshooting
+- **Can't reach Mac:** Confirm `Airport.app` is open and shows **Ready to receive**, both devices are on the same hotspot/LAN, and update the host IP via **Address** on Android if the hotspot IP changed.
+- **Mac asleep:** BLE text works when the Mac is awake or locked-but-awake, and fails when the Mac is asleep. Wake the Mac and tap **Send Again**.
+- **Port conflict (`8765` or `8766`):** `Airport.app` shows **Unavailable** and leaves any external process running. Stop the conflicting process and click **Retry**.
+- **USB accessory not opening:** Reconnect the USB-C cable, confirm **Prefer USB (AOA)** is enabled in Android **Settings**, and tap **Grant USB Permission** if prompted.
+- **Failed transfer:** Partial temp files are removed automatically; tap **Send Again** / **Download Again** (or **Select File Again** if Android lost file permission).

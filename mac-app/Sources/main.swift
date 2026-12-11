@@ -252,7 +252,7 @@ final class ReceiverController {
         updateState(.starting)
 
         guard let receiverPath = resolveReceiverBinary() else {
-            updateState(.unavailable("Bundled TransferReceiver binary not found. Rebuild Transfer.app."))
+            updateState(.unavailable("Bundled TransferReceiver binary not found. Rebuild Airport.app."))
             return
         }
 
@@ -861,7 +861,7 @@ final class MainViewController: NSViewController {
         }
 
         let dropIcon = symbolImage("arrow.up.doc", color: .controlAccentColor, size: 18)
-        let dropLabel = NSTextField(labelWithString: "Drop files here to send to your F54")
+        let dropLabel = NSTextField(labelWithString: "Drop files here to send to your Android device")
         dropLabel.font = .systemFont(ofSize: 13, weight: .medium)
         dropLabel.textColor = .secondaryLabelColor
 
@@ -1232,7 +1232,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defer: false
         )
         win.minSize = NSSize(width: 540, height: 480)
-        win.title = "Transfer"
+        win.title = "Airport"
+        if let icon = Bundle.main.image(forResource: "AppIcon") {
+            NSApp.applicationIconImage = icon
+        }
         win.contentViewController = vc
         win.center()
         win.makeKeyAndOrderFront(nil)

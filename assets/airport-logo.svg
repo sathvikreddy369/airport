@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120" />
+      <stop offset="100%" stop-color="#060911" />
+    </linearGradient>
+    <linearGradient id="skyArrow" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian Squircle Background -->
+  <rect x="32" y="32" width="960" height="960" rx="220" ry="220" fill="url(#bgGrad)" />
+  <rect x="36" y="36" width="952" height="952" rx="216" ry="216" fill="none" stroke="#1E293B" stroke-width="6" />
+
+  <!-- Subtle Runway Dashed Centerline -->
+  <line x1="512" y1="156" x2="512" y2="868"
+        stroke="#334155" stroke-width="18" stroke-linecap="round"
+        stroke-dasharray="48 44" />
+
+  <!-- Upper-Right Outbound Jet Arrow (Sky Blue) -->
+  <path d="M 328 486 L 696 296 L 568 574 L 512 454 L 328 486 Z"
+        fill="url(#skyArrow)" stroke="url(#skyArrow)" stroke-width="16" stroke-linejoin="round" />
+
+  <!-- Lower-Left Return Jet Arrow (Crisp White) -->
+  <path d="M 696 538 L 328 728 L 456 450 L 512 570 L 696 538 Z"
+        fill="#F8FAFC" stroke="#F8FAFC" stroke-width="16" stroke-linejoin="round" />
+</svg>

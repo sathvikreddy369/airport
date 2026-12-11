@@ -36,7 +36,7 @@ struct SelfTestMain {
         // 2. AuthStore: pair, single-use secret, verify, revoke
         let auth = AuthStore(stateDir: stateDir)
         let session = auth.createPairingSession(ttlMs: 60_000)
-        let paired = auth.exchangePairingSecret(secret: session.secret, deviceName: "Galaxy F54")
+        let paired = auth.exchangePairingSecret(secret: session.secret, deviceName: "Android Test Device")
         check(paired != nil, "Valid pairing secret must succeed")
         check(auth.exchangePairingSecret(secret: session.secret, deviceName: "Replay") == nil, "Secret must be single-use")
         check(auth.verifyBearerHeader("Bearer \(paired!.deviceToken)") != nil, "Valid bearer token must authenticate")
@@ -72,24 +72,24 @@ struct SelfTestMain {
 
         // 5. InboxStore deduplication & OutboxStore persistence
         let inbox = InboxStore(stateDir: stateDir)
-        let f1 = inbox.addFileItem(filename: p1.filename, filePath: p1.path, bytes: 5, deviceName: "F54", clientTransferId: "t-1")
-        let f2 = inbox.addFileItem(filename: p1.filename, filePath: p1.path, bytes: 5, deviceName: "F54", clientTransferId: "t-1")
+        let f1 = inbox.addFileItem(filename: p1.filename, filePath: p1.path, bytes: 5, deviceName: "Android", clientTransferId: "t-1")
+        let f2 = inbox.addFileItem(filename: p1.filename, filePath: p1.path, bytes: 5, deviceName: "Android", clientTransferId: "t-1")
         check(f1.id == f2.id, "clientTransferId must deduplicate file")
 
-        let t1 = inbox.addTextItem(text: "hello\nworld", title: nil, deviceName: "F54", clientMessageId: "m-1")
-        let t2 = inbox.addTextItem(text: "hello\nworld", title: nil, deviceName: "F54", clientMessageId: "m-1")
+        let t1 = inbox.addTextItem(text: "hello\nworld", title: nil, deviceName: "Android", clientMessageId: "m-1")
+        let t2 = inbox.addTextItem(text: "hello\nworld", title: nil, deviceName: "Android", clientMessageId: "m-1")
         check(t1.id == t2.id, "clientMessageId must deduplicate text")
 
         let outbox = OutboxStore(stateDir: stateDir)
         let outTxt = outbox.addText(text: "https://example.com")
-        outbox.markAcked(outTxt.id, deviceName: "F54")
+        outbox.markAcked(outTxt.id, deviceName: "Android")
         let outbox2 = OutboxStore(stateDir: stateDir)
         check(outbox2.listPublic().first?.delivered == true, "Outbox must persist across relaunches")
         print("✔ InboxStore deduplication & OutboxStore persistence")
 
         // 6. USB AOA stream parser (valid + mid-frame EOF cleanup)
         let s2 = auth.createPairingSession()
-        let pDev = auth.exchangePairingSecret(secret: s2.secret, deviceName: "F54")!
+        let pDev = auth.exchangePairingSecret(secret: s2.secret, deviceName: "Android")!
         let aoaPipe = Pipe()
         let acks = AckCollector()
         let meta = try JSONSerialization.data(withJSONObject: ["token": pDev.deviceToken, "filename": "usb.bin", "transferId": "usb-1"])

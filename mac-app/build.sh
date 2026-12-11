@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="Transfer.app"
+APP_NAME="Airport.app"
 BUILD_DIR="$ROOT_DIR/mac-app/build"
 APP_DIR="$BUILD_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -18,13 +18,16 @@ echo "Compiling native Mac helpers (aoa-bridge, ble-peripheral)..."
   clang -O2 -fobjc-arc -Wall -Wextra -framework Foundation -framework CoreBluetooth native/ble-peripheral.m -o native/ble-peripheral)
 
 echo "Building $APP_NAME with swiftc..."
-rm -rf "$APP_DIR"
+rm -rf "$APP_DIR" "$BUILD_DIR/Transfer.app"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 cp "$ROOT_DIR/swift-receiver/.build/release/TransferReceiver" "$MACOS_DIR/TransferReceiver"
 cp "$ROOT_DIR/mac-receiver/native/aoa-bridge" "$MACOS_DIR/aoa-bridge"
 cp "$ROOT_DIR/mac-receiver/native/ble-peripheral" "$MACOS_DIR/ble-peripheral"
 chmod +x "$MACOS_DIR/TransferReceiver" "$MACOS_DIR/aoa-bridge" "$MACOS_DIR/ble-peripheral"
+if [[ -f "$ROOT_DIR/mac-app/Resources/AppIcon.icns" ]]; then
+  cp "$ROOT_DIR/mac-app/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
+fi
 
 swiftc -O \
   -framework AppKit \
@@ -47,7 +50,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleIdentifier</key>
   <string>com.sathvik.transfer.mac</string>
   <key>CFBundleName</key>
-  <string>Transfer</string>
+  <string>Airport</string>
+  <key>CFBundleDisplayName</key>
+  <string>Airport</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -65,4 +72,5 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 codesign --force --deep --sign - "$APP_DIR"
+touch "$APP_DIR"
 echo "Built: $APP_DIR"

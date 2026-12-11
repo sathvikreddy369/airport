@@ -14,18 +14,22 @@ import android.os.Build
 import android.os.Bundle
 import android.text.format.Formatter
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -52,6 +56,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -64,19 +69,67 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private lateinit var queue: TransferQueue
     private var pairedMacState = mutableStateOf<PairedMac?>(null)
     private var themeState = mutableStateOf(ThemeSettings())
     private var appSettingsState = mutableStateOf(AppSettings())
     private var isShareModeState = mutableStateOf(false)
     private var usbRefreshTick = mutableIntStateOf(0)
+    private var isLockedState = mutableStateOf(false)
+    private var wasBackgrounded = false
+    private var suppressNextRelock = false
+
+    private val allowedAuthenticators =
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+    private fun canAuthenticateDevice(): Boolean {
+        val mgr = BiometricManager.from(this)
+        return mgr.canAuthenticate(allowedAuthenticators) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    private fun promptBiometricUnlock(
+        title: String = "Unlock Transfer",
+        subtitle: String = "Authenticate to access your paired Mac and transfers",
+        onSuccess: () -> Unit = { isLockedState.value = false },
+    ) {
+        if (!canAuthenticateDevice()) {
+            Toast.makeText(
+                this,
+                "Set a screen lock (PIN, pattern, or fingerprint) in Android Settings first.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        suppressNextRelock = true
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    super.onAuthenticationSucceeded(result)
+                    onSuccess()
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(allowedAuthenticators)
+            .build()
+        prompt.authenticate(info)
+    }
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -89,6 +142,9 @@ class MainActivity : ComponentActivity() {
         pairedMacState.value = PairingStore.load(applicationContext)
         themeState.value = ThemeStore.load(applicationContext)
         appSettingsState.value = AppSettingsStore.load(applicationContext)
+        if (appSettingsState.value.appLockEnabled) {
+            isLockedState.value = true
+        }
         queue = TransferQueue(
             appContext = applicationContext,
             getPairedMac = { pairedMacState.value },
@@ -111,40 +167,81 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             TransferTheme(settings = themeState.value) {
-                TransferScreen(
-                    pairedMac = pairedMacState.value,
-                    themeSettings = themeState.value,
-                    appSettings = appSettingsState.value,
-                    isShareMode = isShareModeState.value,
-                    usbRefreshTick = usbRefreshTick.intValue,
-                    onExitShareMode = { isShareModeState.value = false },
-                    onFinishActivity = { finish() },
-                    onThemeChanged = { updated ->
-                        ThemeStore.save(applicationContext, updated)
-                        themeState.value = updated
-                    },
-                    onAppSettingsChanged = { updated ->
-                        AppSettingsStore.save(applicationContext, updated)
-                        appSettingsState.value = updated
-                    },
-                    onPaired = { paired ->
-                        PairingStore.save(applicationContext, paired)
-                        pairedMacState.value = paired
-                    },
-                    onUpdateAddress = { host, port ->
-                        val current = pairedMacState.value ?: return@TransferScreen
-                        val updated = current.copy(host = host, port = port)
-                        PairingStore.save(applicationContext, updated)
-                        pairedMacState.value = updated
-                    },
-                    onUnpaired = {
-                        PairingStore.clear(applicationContext)
-                        pairedMacState.value = null
-                    },
-                    queue = queue,
-                )
+                if (appSettingsState.value.appLockEnabled && isLockedState.value) {
+                    AppLockScreen(
+                        onUnlockClick = { promptBiometricUnlock() }
+                    )
+                } else {
+                    TransferScreen(
+                        pairedMac = pairedMacState.value,
+                        themeSettings = themeState.value,
+                        appSettings = appSettingsState.value,
+                        isShareMode = isShareModeState.value,
+                        usbRefreshTick = usbRefreshTick.intValue,
+                        onExitShareMode = { isShareModeState.value = false },
+                        onFinishActivity = { finish() },
+                        onSuppressRelock = { suppressNextRelock = true },
+                        onRequestEnableAppLock = { enabled ->
+                            if (!enabled) {
+                                val updated = appSettingsState.value.copy(appLockEnabled = false)
+                                AppSettingsStore.save(applicationContext, updated)
+                                appSettingsState.value = updated
+                                isLockedState.value = false
+                            } else {
+                                promptBiometricUnlock(
+                                    title = "Enable App Lock",
+                                    subtitle = "Confirm your fingerprint, face, or screen lock",
+                                    onSuccess = {
+                                        val updated = appSettingsState.value.copy(appLockEnabled = true)
+                                        AppSettingsStore.save(applicationContext, updated)
+                                        appSettingsState.value = updated
+                                        isLockedState.value = false
+                                        Toast.makeText(applicationContext, "App Lock enabled", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
+                        },
+                        onThemeChanged = { updated ->
+                            ThemeStore.save(applicationContext, updated)
+                            themeState.value = updated
+                        },
+                        onAppSettingsChanged = { updated ->
+                            AppSettingsStore.save(applicationContext, updated)
+                            appSettingsState.value = updated
+                        },
+                        onPaired = { paired ->
+                            PairingStore.save(applicationContext, paired)
+                            pairedMacState.value = paired
+                        },
+                        onUpdateAddress = { host, port ->
+                            val current = pairedMacState.value ?: return@TransferScreen
+                            val updated = current.copy(host = host, port = port)
+                            PairingStore.save(applicationContext, updated)
+                            pairedMacState.value = updated
+                        },
+                        onUnpaired = {
+                            PairingStore.clear(applicationContext)
+                            pairedMacState.value = null
+                        },
+                        queue = queue,
+                    )
+                }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (appSettingsState.value.appLockEnabled && wasBackgrounded && !suppressNextRelock) {
+            isLockedState.value = true
+        }
+        wasBackgrounded = false
+        suppressNextRelock = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        wasBackgrounded = true
     }
 
     override fun onDestroy() {
@@ -219,6 +316,53 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@Composable
+private fun AppLockScreen(onUnlockClick: () -> Unit) {
+    LaunchedEffect(Unit) {
+        onUnlockClick()
+    }
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        "Airport is Locked",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Unlock with your fingerprint, face, or screen lock to access your paired Mac and transfers.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = onUnlockClick,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text("Unlock Airport")
+                    }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TransferScreen(
@@ -229,6 +373,8 @@ fun TransferScreen(
     usbRefreshTick: Int,
     onExitShareMode: () -> Unit,
     onFinishActivity: () -> Unit,
+    onSuppressRelock: () -> Unit,
+    onRequestEnableAppLock: (Boolean) -> Unit,
     onThemeChanged: (ThemeSettings) -> Unit,
     onAppSettingsChanged: (AppSettings) -> Unit,
     onPaired: (PairedMac) -> Unit,
@@ -382,10 +528,19 @@ fun TransferScreen(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(if (isShareMode) "Send to Mac" else "Transfer") },
+                title = {
+                    Text(
+                        text = if (isShareMode) "Send to Mac" else "Airport",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                },
                 actions = {
-                    TextButton(onClick = { showSettingsDialog = true }) {
-                        Text("Settings")
+                    FilledTonalButton(
+                        onClick = { showSettingsDialog = true },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(end = 8.dp).height(36.dp),
+                    ) {
+                        Text("Settings", maxLines = 1)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -423,6 +578,7 @@ fun TransferScreen(
                                         setBeepEnabled(false)
                                         setOrientationLocked(false)
                                     }
+                                    onSuppressRelock()
                                     qrLauncher.launch(opts)
                                 },
                                 enabled = !isPairing,
@@ -514,44 +670,60 @@ fun TransferScreen(
                     SurfaceCard {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF22C55E))
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF22C55E))
+                                    )
+                                    Text(
+                                        text = "Mac Paired",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
                                 Text(
-                                    text = "Paired Mac · ${pairedMac.host}:${pairedMac.port}",
-                                    style = MaterialTheme.typography.titleSmall
+                                    text = if (usbPermitted) "USB Ready" else "Wi-Fi / Hotspot",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (usbPermitted) Color(0xFF22C55E) else MaterialTheme.colorScheme.primary,
                                 )
                             }
-                            Text(
-                                text = "TLS SHA-256: ${pairedMac.fingerprint256.take(16)}…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (usbAcc != null) {
-                                StatusBanner(
-                                    text = if (usbPermitted) {
-                                        "USB Wired (AOA) ready — files will use USB"
-                                    } else {
-                                        "USB AOA host detected — grant USB permission"
-                                    },
-                                    isError = !usbPermitted
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${pairedMac.host}:${pairedMac.port}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                if (!usbPermitted) {
-                                    OutlinedButton(
-                                        onClick = { AoaTransport.requestPermission(context, usbAcc) },
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text("Grant USB Permission")
-                                    }
+                                Text(
+                                    text = "TLS · ${pairedMac.fingerprint256.take(16)}…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (usbAcc != null && !usbPermitted) {
+                                StatusBanner(
+                                    text = "USB cable detected — grant permission for wired speed",
+                                    isError = true
+                                )
+                                OutlinedButton(
+                                    onClick = { AoaTransport.requestPermission(context, usbAcc) },
+                                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                                ) {
+                                    Text("Grant USB Permission", maxLines = 1)
                                 }
                             }
                             Row(
@@ -576,15 +748,17 @@ fun TransferScreen(
                                         }
                                     },
                                     enabled = !isTestingHealth,
-                                    modifier = Modifier.weight(1f)
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
                                 ) {
-                                    Text(if (isTestingHealth) "Testing…" else "Test")
+                                    Text(if (isTestingHealth) "Testing…" else "Test", maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = { showAddressDialog = true },
-                                    modifier = Modifier.weight(1f)
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
                                 ) {
-                                    Text("Address")
+                                    Text("Address", maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -594,9 +768,10 @@ fun TransferScreen(
                                             onUnpaired()
                                         }
                                     },
-                                    modifier = Modifier.weight(1f)
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
                                 ) {
-                                    Text("Unpair")
+                                    Text("Unpair", maxLines = 1)
                                 }
                             }
                             if (healthStatus != null) {
@@ -607,40 +782,58 @@ fun TransferScreen(
                 }
 
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
+                    SurfaceCard {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Button(
-                                onClick = { filePicker.launch(arrayOf("*/*")) },
-                                modifier = Modifier.weight(1f)
+                            Text(
+                                "Send to Mac",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "Uses USB when wired, pinned HTTPS over hotspot, or Bluetooth for text.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Send files")
+                                Button(
+                                    onClick = {
+                                        onSuppressRelock()
+                                        filePicker.launch(arrayOf("*/*"))
+                                    },
+                                    modifier = Modifier.weight(1f).height(46.dp)
+                                ) {
+                                    Text("Send files", maxLines = 1)
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        val clipText = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                        if (clipText.isNullOrBlank()) {
+                                            Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            queue.enqueueText(clipText)
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f).height(46.dp)
+                                ) {
+                                    Text("Paste & send", maxLines = 1)
+                                }
                             }
-                            FilledTonalButton(
-                                onClick = {
-                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    val clipText = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                                    if (clipText.isNullOrBlank()) {
-                                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        queue.enqueueText(clipText)
-                                    }
-                                },
-                                modifier = Modifier.weight(1f)
+                            OutlinedButton(
+                                onClick = { showTextDialog = true },
+                                modifier = Modifier.fillMaxWidth().height(42.dp)
                             ) {
-                                Text("Paste & send")
+                                Text("Compose text or link", maxLines = 1)
                             }
-                        }
-                        OutlinedButton(
-                            onClick = { showTextDialog = true },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Send text or link (Wi-Fi / USB / BLE)")
-                        }
-                        if (bleStatus != null) {
-                            StatusBanner(text = bleStatus!!, isError = bleIsError)
+                            if (bleStatus != null) {
+                                StatusBanner(text = bleStatus!!, isError = bleIsError)
+                            }
                         }
                     }
                 }
@@ -692,7 +885,9 @@ fun TransferScreen(
                                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                             Text(
                                                 text = item.filename ?: item.text.orEmpty(),
-                                                style = MaterialTheme.typography.bodyMedium
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                             Text(
                                                 text = if (item.type == "file") {
@@ -718,6 +913,7 @@ fun TransferScreen(
                                                 onClick = {
                                                     if (appSettings.saveDestination == SaveDestination.AskEveryTime) {
                                                         pendingSaveItem = item
+                                                        onSuppressRelock()
                                                         createDocLauncher.launch(item.filename ?: "mac-file")
                                                     } else {
                                                         startOutboxDownload(item, null)
@@ -785,6 +981,7 @@ fun TransferScreen(
                         onRetry = { queue.retry(item.id) },
                         onReselect = {
                             reselectTargetId = item.id
+                            onSuppressRelock()
                             reselectPicker.launch(arrayOf("*/*"))
                         }
                     )
@@ -840,6 +1037,7 @@ fun TransferScreen(
             pairedMac = pairedMac,
             onThemeChanged = onThemeChanged,
             onAppSettingsChanged = onAppSettingsChanged,
+            onRequestEnableAppLock = onRequestEnableAppLock,
             onEditAddress = {
                 showSettingsDialog = false
                 showAddressDialog = true
@@ -951,6 +1149,7 @@ private fun SettingsDialog(
     pairedMac: PairedMac?,
     onThemeChanged: (ThemeSettings) -> Unit,
     onAppSettingsChanged: (AppSettings) -> Unit,
+    onRequestEnableAppLock: (Boolean) -> Unit,
     onEditAddress: () -> Unit,
     onUnpair: () -> Unit,
     onDismiss: () -> Unit,
@@ -1045,6 +1244,26 @@ private fun SettingsDialog(
                     Switch(
                         checked = appSettings.autoClearCompleted,
                         onCheckedChange = { onAppSettingsChanged(appSettings.copy(autoClearCompleted = it)) }
+                    )
+                }
+
+                Text("Security", style = MaterialTheme.typography.titleSmall)
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("App Lock", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Require fingerprint, face, or screen lock to open Transfer",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = appSettings.appLockEnabled,
+                        onCheckedChange = onRequestEnableAppLock
                     )
                 }
 

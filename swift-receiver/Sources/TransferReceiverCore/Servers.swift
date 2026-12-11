@@ -119,8 +119,31 @@ public final class ReceiverHub: @unchecked Sendable {
     private var revision: Int = 1
     private var sseContinuations: [UUID: AsyncStream<ByteBuffer>.Continuation] = [:]
     private var activePair: ActivePairPayload?
+    private var failedPairTimestamps: [TimeInterval] = []
     public let activeTransfers = ManagedAtomic<Int>(0)
     public var actualHttpsPort: Int
+
+    public func isPairRateLimited() -> Bool {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        defer { lock.unlock() }
+        failedPairTimestamps = failedPairTimestamps.filter { now - $0 < 60.0 }
+        return failedPairTimestamps.count >= 5
+    }
+
+    public func recordFailedPairAttempt() {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        failedPairTimestamps = failedPairTimestamps.filter { now - $0 < 60.0 }
+        failedPairTimestamps.append(now)
+        lock.unlock()
+    }
+
+    public func clearFailedPairAttempts() {
+        lock.lock()
+        failedPairTimestamps.removeAll()
+        lock.unlock()
+    }
 
     public struct ActivePairPayload: Codable, Sendable {
         public let uri: String
@@ -247,14 +270,19 @@ public func buildHttpsRouter(hub: ReceiverHub) -> Router<BasicRequestContext> {
     }
 
     router.post("/v1/pair") { request, _ in
+        if hub.isPairRateLimited() {
+            return jsonResponse(.tooManyRequests, ["ok": false, "error": "Too many failed pairing attempts. Wait 60 seconds and try again."])
+        }
         do {
             let body = try await readBoundedJson(request, maxBytes: maxPairJsonBytes)
             guard let paired = hub.authStore.exchangePairingSecret(
                 secret: body["secret"] as? String,
                 deviceName: body["deviceName"] as? String
             ) else {
+                hub.recordFailedPairAttempt()
                 return jsonResponse(.unauthorized, ["ok": false, "error": "Invalid or expired pairing secret"])
             }
+            hub.clearFailedPairAttempts()
             return jsonResponse(.created, [
                 "ok": true,
                 "deviceId": paired.deviceId,
@@ -749,10 +777,12 @@ private struct LoopbackSecurityMiddleware: RouterMiddleware {
         guard isLoopbackHost(request.head.authority) else {
             return jsonResponse(.forbidden, ["ok": false, "error": "Forbidden Host header"])
         }
-        if request.method == .post && request.uri.path.hasPrefix("/api/") {
+        if request.uri.path.hasPrefix("/api/") {
             guard isLoopbackOrigin(request.headers[.origin]) else {
                 return jsonResponse(.forbidden, ["ok": false, "error": "Cross-origin request blocked"])
             }
+        }
+        if request.method == .post && request.uri.path.hasPrefix("/api/") {
             let provided = request.headers[HTTPField.Name("X-Control-Token")!] ?? ""
             if !uiToken.isEmpty && !timingSafeEqual(provided, uiToken) {
                 return jsonResponse(.unauthorized, ["ok": false, "error": "Missing or invalid X-Control-Token"])
