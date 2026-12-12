@@ -74,15 +74,58 @@ public func reconcileStalePartials(receiveDir: String) -> Int {
     return cleaned
 }
 
-public func publishUniqueFile(tempPath: String, receiveDir: String, safeFilename: String) throws -> (filename: String, path: String) {
+public func sanitizeRelativePath(_ rawHeader: String?) -> String? {
+    guard let rawHeader else { return nil }
+    let trimmed = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+    let decoded = trimmed.removingPercentEncoding ?? trimmed
+    let cleaned = decoded
+        .replacingOccurrences(of: "\\", with: "/")
+        .unicodeScalars
+        .filter { $0.value >= 0x20 && $0.value != 0x7f }
+        .map(String.init)
+        .joined()
+    let rawParts = cleaned.split(separator: "/").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+    var safeParts: [String] = []
+    for part in rawParts {
+        if part.isEmpty || part == "." { continue }
+        if part == ".." { return nil }
+        var p = part
+        while p.hasPrefix(".") { p.removeFirst() }
+        if !p.isEmpty {
+            safeParts.append(String(p.prefix(180)))
+        }
+    }
+    return safeParts.isEmpty ? nil : safeParts.joined(separator: "/")
+}
+
+public func publishUniqueFile(tempPath: String, receiveDir: String, safeFilename: String, relativePath: String? = nil) throws -> (filename: String, path: String) {
     let resolvedDir = URL(fileURLWithPath: receiveDir).standardizedFileURL.path
-    let ext = (safeFilename as NSString).pathExtension
-    let stem = ext.isEmpty ? safeFilename : (safeFilename as NSString).deletingPathExtension
+    var targetDir = resolvedDir
+    var targetFilename = safeFilename
+    if let rel = sanitizeRelativePath(relativePath) {
+        let comps = rel.split(separator: "/").map(String.init)
+        if let last = comps.last {
+            targetFilename = sanitizeFilename(last)
+        }
+        if comps.count > 1 {
+            let subDir = comps.dropLast().joined(separator: "/")
+            let subURL = URL(fileURLWithPath: resolvedDir).appendingPathComponent(subDir).standardizedFileURL
+            guard subURL.path.hasPrefix(resolvedDir + "/") else {
+                throw FilePipelineError.io("Resolved subfolder escaped receive directory")
+            }
+            try FileManager.default.createDirectory(at: subURL, withIntermediateDirectories: true)
+            targetDir = subURL.path
+        }
+    }
+
+    let ext = (targetFilename as NSString).pathExtension
+    let stem = ext.isEmpty ? targetFilename : (targetFilename as NSString).deletingPathExtension
 
     for attempt in 0..<10_000 {
-        let candidateName = attempt == 0 ? safeFilename : "\(stem) (\(attempt)).\(ext)"
+        let candidateName = attempt == 0 ? targetFilename : "\(stem) (\(attempt)).\(ext)"
         let finalName = ext.isEmpty && attempt > 0 ? "\(stem) (\(attempt))" : candidateName
-        let candidatePath = URL(fileURLWithPath: resolvedDir).appendingPathComponent(finalName).standardizedFileURL.path
+        let candidatePath = URL(fileURLWithPath: targetDir).appendingPathComponent(finalName).standardizedFileURL.path
         guard candidatePath.hasPrefix(resolvedDir + "/") else {
             throw FilePipelineError.io("Resolved path escaped receive directory")
         }
@@ -104,6 +147,7 @@ public final class ValidatedFileWriter {
     public let tempPath: String
     public let receiveDir: String
     public let safeFilename: String
+    public let relativePath: String?
     public let maxBytes: Int64
     public let declaredLength: Int64?
     public private(set) var bytesWritten: Int64 = 0
@@ -111,7 +155,7 @@ public final class ValidatedFileWriter {
     private let fd: Int32
     private var closed = false
 
-    public init(receiveDir: String, rawFilename: String?, declaredLength: Int64?, maxBytes: Int64) throws {
+    public init(receiveDir: String, rawFilename: String?, declaredLength: Int64?, maxBytes: Int64, relativePath: String? = nil) throws {
         if let declaredLength, declaredLength > maxBytes {
             throw FilePipelineError.payloadTooLarge(maxBytes)
         }
@@ -120,6 +164,7 @@ public final class ValidatedFileWriter {
 
         self.receiveDir = resolvedDir
         self.safeFilename = sanitizeFilename(rawFilename)
+        self.relativePath = sanitizeRelativePath(relativePath)
         self.declaredLength = declaredLength
         self.maxBytes = maxBytes
         self.tempPath = (resolvedDir as NSString).appendingPathComponent(".part-\(UUID().uuidString).tmp")
@@ -167,7 +212,7 @@ public final class ValidatedFileWriter {
             throw FilePipelineError.incompleteUpload("Content-Length mismatch: expected \(declaredLength), got \(bytesWritten)")
         }
         do {
-            let published = try publishUniqueFile(tempPath: tempPath, receiveDir: receiveDir, safeFilename: safeFilename)
+            let published = try publishUniqueFile(tempPath: tempPath, receiveDir: receiveDir, safeFilename: safeFilename, relativePath: relativePath)
             return (published.filename, published.path, bytesWritten)
         } catch {
             Darwin.unlink(tempPath)

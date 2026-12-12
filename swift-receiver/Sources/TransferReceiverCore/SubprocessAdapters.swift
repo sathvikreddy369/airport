@@ -10,9 +10,11 @@ private let bli1Magic = Data("BLI1".utf8)
 public func processAoaStream(
     inputFd: Int32,
     writeAck: @escaping @Sendable ([String: Any]) -> Void,
+    writeRaw: @escaping @Sendable (Data) -> Void = { _ in },
     receiveDir: String,
     authStore: AuthStore,
     inboxStore: InboxStore?,
+    outboxStore: OutboxStore? = nil,
     maxBytes: Int64 = defaultMaxBytes
 ) {
     var buf = Data()
@@ -114,7 +116,8 @@ public func processAoaStream(
                                 receiveDir: receiveDir,
                                 rawFilename: currentMeta["filename"] as? String,
                                 declaredLength: Int64(remainingBody),
-                                maxBytes: maxBytes
+                                maxBytes: maxBytes,
+                                relativePath: currentMeta["relativePath"] as? String
                             )
                         } catch {
                             fileError = error
@@ -162,7 +165,8 @@ public func processAoaStream(
                                 filePath: saved.path,
                                 bytes: saved.bytes,
                                 deviceName: "\(authorizedDevice!.deviceName) (USB)",
-                                clientTransferId: transferId
+                                clientTransferId: transferId,
+                                relativePath: writer.relativePath
                             )
                             writeAck(["ok": true, "filename": saved.filename, "bytes": saved.bytes])
                         } catch {
@@ -191,6 +195,52 @@ public func processAoaStream(
                         )
                         writeAck(["ok": true, "id": item?.id as Any, "bytes": text.utf8.count])
                     }
+                } else if currentKind == 3 {
+                    // OUTBOX_LIST
+                    let items = (outboxStore?.listPublic() ?? []).map { it -> [String: Any] in
+                        var dict: [String: Any] = [
+                            "id": it.id,
+                            "type": it.type,
+                            "bytes": it.bytes,
+                            "delivered": it.delivered,
+                        ]
+                        if let fn = it.filename { dict["filename"] = fn }
+                        if let rp = it.relativePath { dict["relativePath"] = rp }
+                        if let txt = it.text { dict["text"] = txt }
+                        return dict
+                    }
+                    writeAck(["ok": true, "items": items])
+                } else if currentKind == 4 {
+                    // OUTBOX_GET
+                    let reqId = currentMeta["id"] as? String ?? ""
+                    guard let item = outboxStore?.getItem(reqId),
+                          item.type == "file",
+                          let fp = item.filePath,
+                          let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: fp)) else {
+                        writeAck(["ok": false, "error": "Outbox file not found"])
+                        resetFrame()
+                        continue parseLoop
+                    }
+                    defer { try? handle.close() }
+                    let actualBytes = (try? FileManager.default.attributesOfItem(atPath: fp)[.size] as? Int64) ?? item.bytes
+                    writeAck([
+                        "ok": true,
+                        "id": item.id,
+                        "filename": item.filename ?? "mac-file",
+                        "bytes": actualBytes,
+                    ])
+                    var remaining = actualBytes
+                    while remaining > 0 {
+                        let toRead = Int(min(32 * 1024, remaining))
+                        guard let chunk = try? handle.read(upToCount: toRead), !chunk.isEmpty else { break }
+                        writeRaw(chunk)
+                        remaining -= Int64(chunk.count)
+                    }
+                } else if currentKind == 5 {
+                    // OUTBOX_ACK
+                    let reqId = currentMeta["id"] as? String ?? ""
+                    let ok = outboxStore?.markAcked(reqId, deviceName: "\(authorizedDevice!.deviceName) (USB)") ?? false
+                    writeAck(["ok": ok])
                 } else {
                     writeAck(["ok": false, "error": "Unknown frame kind: \(currentKind)"])
                 }
@@ -335,16 +385,16 @@ public final class HelperSubprocessManager: @unchecked Sendable {
 
     public init() {}
 
-    public func startAoa(binPath: String, receiveDir: String, authStore: AuthStore, inboxStore: InboxStore, maxBytes: Int64) {
+    public func startAoa(binPath: String, receiveDir: String, authStore: AuthStore, inboxStore: InboxStore, outboxStore: OutboxStore? = nil, maxBytes: Int64) {
         guard FileManager.default.isExecutableFile(atPath: binPath) else {
             aoaStatus = "stopped"
             return
         }
         aoaStatus = "running"
-        launchAoa(binPath: binPath, receiveDir: receiveDir, authStore: authStore, inboxStore: inboxStore, maxBytes: maxBytes)
+        launchAoa(binPath: binPath, receiveDir: receiveDir, authStore: authStore, inboxStore: inboxStore, outboxStore: outboxStore, maxBytes: maxBytes)
     }
 
-    private func launchAoa(binPath: String, receiveDir: String, authStore: AuthStore, inboxStore: InboxStore, maxBytes: Int64) {
+    private func launchAoa(binPath: String, receiveDir: String, authStore: AuthStore, inboxStore: InboxStore, outboxStore: OutboxStore?, maxBytes: Int64) {
         lock.lock()
         if stopped {
             lock.unlock()
@@ -380,9 +430,13 @@ public final class HelperSubprocessManager: @unchecked Sendable {
                         try? inHandle.write(contentsOf: line)
                     }
                 },
+                writeRaw: { data in
+                    try? inHandle.write(contentsOf: data)
+                },
                 receiveDir: receiveDir,
                 authStore: authStore,
                 inboxStore: inboxStore,
+                outboxStore: outboxStore,
                 maxBytes: maxBytes
             )
             try? outPipe.fileHandleForReading.close()
@@ -397,7 +451,7 @@ public final class HelperSubprocessManager: @unchecked Sendable {
             self.lock.unlock()
             if shouldRespawn {
                 DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
-                    self.launchAoa(binPath: binPath, receiveDir: receiveDir, authStore: authStore, inboxStore: inboxStore, maxBytes: maxBytes)
+                    self.launchAoa(binPath: binPath, receiveDir: receiveDir, authStore: authStore, inboxStore: inboxStore, outboxStore: outboxStore, maxBytes: maxBytes)
                 }
             }
         }

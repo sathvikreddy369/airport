@@ -22,12 +22,12 @@ sequenceDiagram
     MacUI->>Swift: POST /api/outbox/files or /text (X-Control-Token)
     Swift->>Swift: Stage payload in ~/.transfer-mac/outbox-files/
     Swift-->>MacUI: SSE /events (State: Waiting for phone)
-    Phone->>Swift: GET /v1/outbox (Bearer token, pinned TLS)
-    Swift-->>Phone: Pending item list
-    Phone->>Swift: GET /v1/outbox/{id}/download (64-bit Range supported)
+    Phone->>Swift: GET /v1/outbox (HTTPS) or TRN1 kind=3 (USB AOA)
+    Swift-->>Phone: Pending item list (with optional relativePath)
+    Phone->>Swift: GET /v1/outbox/{id}/download or TRN1 kind=4 (USB AOA)
     Swift-->>Phone: Streamed file bytes
-    Phone->>Phone: Save to Downloads/Transfer or SAF URI
-    Phone->>Swift: POST /v1/outbox/{id}/ack
+    Phone->>Phone: Save to Downloads/Transfer[/subfolder] or SAF URI + ReceivedFromMacStore
+    Phone->>Swift: POST /v1/outbox/{id}/ack or TRN1 kind=5 (USB AOA)
     Swift->>Swift: Mark item Delivered in outbox.json
     Swift-->>MacUI: SSE /events (State: Delivered)
 ```

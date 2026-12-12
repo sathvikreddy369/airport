@@ -91,7 +91,7 @@ struct TransferReceiverMain {
         let execDir = (CommandLine.arguments[0] as NSString).deletingLastPathComponent
         if opts.aoa {
             let aoaBin = opts.aoaBin ?? (execDir as NSString).appendingPathComponent("aoa-bridge")
-            helpers.startAoa(binPath: aoaBin, receiveDir: opts.dir, authStore: authStore, inboxStore: inboxStore, maxBytes: opts.maxBytes)
+            helpers.startAoa(binPath: aoaBin, receiveDir: opts.dir, authStore: authStore, inboxStore: inboxStore, outboxStore: outboxStore, maxBytes: opts.maxBytes)
         }
         if opts.ble {
             let bleBin = opts.bleBin ?? (execDir as NSString).appendingPathComponent("ble-peripheral")

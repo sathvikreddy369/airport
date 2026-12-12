@@ -861,7 +861,7 @@ final class MainViewController: NSViewController {
         }
 
         let dropIcon = symbolImage("arrow.up.doc", color: .controlAccentColor, size: 18)
-        let dropLabel = NSTextField(labelWithString: "Drop files here to send to your Android device")
+        let dropLabel = NSTextField(labelWithString: "Drop files or folders here to send to your Android device")
         dropLabel.font = .systemFont(ofSize: 13, weight: .medium)
         dropLabel.textColor = .secondaryLabelColor
 
@@ -873,11 +873,15 @@ final class MainViewController: NSViewController {
         chooseBtn.bezelStyle = .rounded
         chooseBtn.controlSize = .regular
 
+        let chooseFolderBtn = NSButton(title: "Choose Folder…", target: self, action: #selector(chooseFolder))
+        chooseFolderBtn.bezelStyle = .rounded
+        chooseFolderBtn.controlSize = .regular
+
         let clipBtn = NSButton(title: "Send Clipboard", target: self, action: #selector(sendClipboard))
         clipBtn.bezelStyle = .rounded
         clipBtn.controlSize = .regular
 
-        let sendBtns = NSStackView(views: [chooseBtn, clipBtn])
+        let sendBtns = NSStackView(views: [chooseBtn, chooseFolderBtn, clipBtn])
         sendBtns.spacing = 10
 
         let dropInner = NSStackView(views: [dropTitleRow, sendBtns])
@@ -1144,8 +1148,32 @@ final class MainViewController: NSViewController {
     }
 
     private func sendLocalFiles(_ urls: [URL]) {
+        let fm = FileManager.default
         for url in urls {
-            receiver.postJson(path: "/api/outbox/local-file", body: ["filePath": url.path])
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                let rootName = url.lastPathComponent
+                let baseLen = url.standardizedFileURL.path.count + 1
+                if let enumerator = fm.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for case let fileURL as URL in enumerator {
+                        let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+                        if vals?.isDirectory == true || vals?.isRegularFile != true { continue }
+                        let fullPath = fileURL.standardizedFileURL.path
+                        let relSub = fullPath.count > baseLen ? String(fullPath.dropFirst(baseLen)) : fileURL.lastPathComponent
+                        receiver.postJson(
+                            path: "/api/outbox/local-file",
+                            body: ["filePath": fullPath, "relativePath": "\(rootName)/\(relSub)"]
+                        )
+                    }
+                }
+            } else {
+                receiver.postJson(path: "/api/outbox/local-file", body: ["filePath": url.path])
+            }
         }
     }
 
@@ -1164,6 +1192,16 @@ final class MainViewController: NSViewController {
         panel.allowsMultipleSelection = true
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
+        if panel.runModal() == .OK {
+            sendLocalFiles(panel.urls)
+        }
+    }
+
+    @objc private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
         if panel.runModal() == .OK {
             sendLocalFiles(panel.urls)
         }

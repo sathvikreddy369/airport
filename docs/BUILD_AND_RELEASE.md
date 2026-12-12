@@ -44,8 +44,8 @@ swift run TransferReceiverSelfTest
 cd android
 ./gradlew assembleDebug assembleRelease
 ```
-- **Debug APK:** `android/app/build/outputs/apk/debug/app-debug.apk` (~13 MB, signed with the Android debug keystore)
-- **Release APK:** `android/app/build/outputs/apk/release/app-release-unsigned.apk` (`2.1 MB`, R8-minified and resource-shrunk via `android/app/proguard-rules.pro`)
+- **Debug APK:** `android/app/build/outputs/apk/debug/app-debug.apk` (~11 MB, signed with the Android debug keystore)
+- **Release APK:** `android/app/build/outputs/apk/release/app-release.apk` (`2.2 MB`, R8-minified and resource-shrunk via `android/app/proguard-rules.pro`, signed with the local debug keystore by default for seamless `adb install -r` updates)
 
 ---
 
@@ -54,7 +54,7 @@ cd android
 | Artifact | Signing | Install / Update Behavior |
 | :--- | :--- | :--- |
 | **Android Debug APK** | Standard Android debug key | Installs directly over prior debug builds with `adb install -r app/build/outputs/apk/debug/app-debug.apk`, preserving Keystore pairing and settings. |
-| **Android Release APK** | **Unsigned** (no `signingConfig` in `build.gradle.kts`) | Cannot be installed on Android until signed with a release keystore (`apksigner` or a configured `signingConfig`). Switching from debug to a release-signed package requires uninstalling the debug build first (signature change). |
+| **Android Release APK** | Debug keystore by default (configure a release keystore before Play Store distribution) | Installs directly with `adb install -r app/build/outputs/apk/release/app-release.apk` at ~2.2 MB, preserving Keystore pairing and settings. |
 | **Mac `Airport.app`** | Ad-hoc local signature (`codesign --sign -`) | Runs directly from Finder on the build machine. Not Developer ID signed or notarized for distribution to other Macs. |
 
 ---

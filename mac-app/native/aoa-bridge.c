@@ -169,7 +169,7 @@ int main(void) {
 
         while (keep_running) {
             int transferred = 0;
-            int r = libusb_bulk_transfer(h, ep_in, in_buf, sizeof(in_buf), &transferred, 100);
+            int r = libusb_bulk_transfer(h, ep_in, in_buf, sizeof(in_buf), &transferred, 25);
             if (r == 0 && transferred > 0) {
                 ssize_t off = 0;
                 while (off < transferred) {
@@ -182,18 +182,24 @@ int main(void) {
                 break;
             }
 
-            struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
-            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+            while (keep_running) {
+                struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
+                if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) {
+                    break;
+                }
                 ssize_t n = read(STDIN_FILENO, out_buf, sizeof(out_buf));
                 if (n > 0) {
                     int sent = 0;
                     int wr = libusb_bulk_transfer(h, ep_out, out_buf, (int)n, &sent, 2000);
                     if (wr != 0 && wr != LIBUSB_ERROR_TIMEOUT) {
                         fprintf(stderr, "[aoa-bridge] USB OUT error (%s)\n", libusb_error_name(wr));
+                        keep_running = 0;
                         break;
                     }
                 } else if (n == 0) {
                     keep_running = 0;
+                    break;
+                } else {
                     break;
                 }
             }

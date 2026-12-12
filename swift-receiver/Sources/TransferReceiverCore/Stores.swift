@@ -190,6 +190,7 @@ public struct InboxItemRecord: Codable, Sendable {
     public let clientMessageId: String?
     public let type: String
     public let filename: String?
+    public let relativePath: String?
     public let path: String?
     public var savedPath: String?
     public var savedAt: String?
@@ -232,7 +233,7 @@ public final class InboxStore: @unchecked Sendable {
     }
 
     @discardableResult
-    public func addFileItem(filename: String, filePath: String, bytes: Int64, deviceName: String, clientTransferId: String? = nil) -> InboxItemRecord {
+    public func addFileItem(filename: String, filePath: String, bytes: Int64, deviceName: String, clientTransferId: String? = nil, relativePath: String? = nil) -> InboxItemRecord {
         lock.lock()
         if let tid = clientTransferId,
            let existing = items.first(where: { $0.type == "file" && $0.clientTransferId == tid && $0.path != nil && FileManager.default.fileExists(atPath: $0.path!) }) {
@@ -245,6 +246,7 @@ public final class InboxStore: @unchecked Sendable {
             clientMessageId: nil,
             type: "file",
             filename: filename,
+            relativePath: relativePath,
             path: URL(fileURLWithPath: filePath).standardizedFileURL.path,
             savedPath: nil,
             savedAt: nil,
@@ -279,6 +281,7 @@ public final class InboxStore: @unchecked Sendable {
             clientMessageId: clientMessageId,
             type: "text",
             filename: nil,
+            relativePath: nil,
             path: nil,
             savedPath: nil,
             savedAt: nil,
@@ -382,6 +385,7 @@ public struct OutboxItemRecord: Codable, Sendable {
     public let id: String
     public let type: String
     public let filename: String?
+    public let relativePath: String?
     public let filePath: String?
     public let text: String?
     public let bytes: Int64
@@ -393,6 +397,7 @@ public struct PublicOutboxItem: Codable, Sendable {
     public let id: String
     public let type: String
     public let filename: String?
+    public let relativePath: String?
     public let text: String?
     public let bytes: Int64
     public let createdAt: String
@@ -433,7 +438,7 @@ public final class OutboxStore: @unchecked Sendable {
     }
 
     @discardableResult
-    public func addFile(filename: String, tempFilePath: String, bytes: Int64) throws -> OutboxItemRecord {
+    public func addFile(filename: String, tempFilePath: String, bytes: Int64, relativePath: String? = nil) throws -> OutboxItemRecord {
         try FileManager.default.createDirectory(atPath: outboxFilesDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let id = UUID().uuidString.lowercased()
         let safeName = (filename as NSString).lastPathComponent
@@ -444,6 +449,7 @@ public final class OutboxStore: @unchecked Sendable {
             id: id,
             type: "file",
             filename: safeName.isEmpty ? "file" : safeName,
+            relativePath: relativePath,
             filePath: storedPath,
             text: nil,
             bytes: bytes,
@@ -465,6 +471,7 @@ public final class OutboxStore: @unchecked Sendable {
             id: UUID().uuidString.lowercased(),
             type: "text",
             filename: nil,
+            relativePath: nil,
             filePath: nil,
             text: text,
             bytes: Int64(text.utf8.count),
@@ -488,6 +495,7 @@ public final class OutboxStore: @unchecked Sendable {
                 id: $0.id,
                 type: $0.type,
                 filename: $0.filename,
+                relativePath: $0.relativePath,
                 text: $0.text,
                 bytes: $0.bytes,
                 createdAt: $0.createdAt,

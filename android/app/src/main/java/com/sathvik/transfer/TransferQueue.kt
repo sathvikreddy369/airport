@@ -34,6 +34,9 @@ data class QueueItem(
     val status: QueueStatus = QueueStatus.Queued,
     val bytesSent: Long = 0L,
     val totalBytes: Long? = null,
+    val speedBytesPerSec: Long? = null,
+    val etaSeconds: Long? = null,
+    val fallbackReason: String? = null,
     val detail: String? = null,
     val accessLost: Boolean = false,
 )
@@ -50,6 +53,19 @@ class TransferQueue(
     private var activeCall: Call? = null
     private var activePfd: ParcelFileDescriptor? = null
     private var workerRunning = false
+
+    fun enqueueFolderFiles(files: List<PickedFile>) {
+        if (files.isEmpty()) return
+        val newItems = files.map { meta ->
+            QueueItem(
+                displayTitle = meta.relativePath ?: meta.name,
+                payload = QueuePayload.File(meta),
+                totalBytes = meta.sizeBytes,
+            )
+        }
+        _items.update { it + newItems }
+        kickWorker()
+    }
 
     fun enqueueFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -164,21 +180,74 @@ class TransferQueue(
                     }
 
                     updateItem(next.id) {
-                        it.copy(status = QueueStatus.Sending, bytesSent = 0L, detail = null, accessLost = false)
+                        it.copy(
+                            status = QueueStatus.Sending,
+                            bytesSent = 0L,
+                            speedBytesPerSec = null,
+                            etaSeconds = null,
+                            fallbackReason = null,
+                            detail = null,
+                            accessLost = false,
+                        )
                     }
 
                     val settings = getSettings()
+                    val rawAccessory = AoaTransport.findAccessory(appContext)
                     val usbAccessory = if (settings.preferUsbAoa) {
-                        AoaTransport.findAccessory(appContext)
-                            ?.takeIf { AoaTransport.hasPermission(appContext, it) }
+                        rawAccessory?.takeIf { AoaTransport.hasPermission(appContext, it) }
                     } else {
                         null
+                    }
+
+                    var lastSampleMs = System.currentTimeMillis()
+                    var lastSampleBytes = 0L
+                    var smoothedBps = 0.0
+                    fun reportProgress(sent: Long, total: Long?) {
+                        val now = System.currentTimeMillis()
+                        val dtMs = now - lastSampleMs
+                        var speedOut: Long? = null
+                        var etaOut: Long? = null
+                        if (dtMs >= 350L && sent >= lastSampleBytes) {
+                            val instantBps = ((sent - lastSampleBytes) * 1000.0) / dtMs.toDouble()
+                            smoothedBps = if (smoothedBps <= 0.0) instantBps else (0.35 * instantBps + 0.65 * smoothedBps)
+                            lastSampleMs = now
+                            lastSampleBytes = sent
+                        }
+                        if (smoothedBps > 1024.0) {
+                            speedOut = smoothedBps.toLong()
+                            if (total != null && total > sent) {
+                                etaOut = ((total - sent) / smoothedBps).toLong().coerceAtLeast(1L)
+                            }
+                        }
+                        updateItem(next.id) {
+                            if (it.status == QueueStatus.Sending) {
+                                it.copy(
+                                    bytesSent = sent,
+                                    totalBytes = total ?: it.totalBytes,
+                                    speedBytesPerSec = speedOut ?: it.speedBytesPerSec,
+                                    etaSeconds = etaOut ?: it.etaSeconds,
+                                )
+                            } else {
+                                it
+                            }
+                        }
                     }
 
                     when (val payload = next.payload) {
                         is QueuePayload.File -> {
                             var usedUsb = false
                             var res: Result<UploadResult>? = null
+                            var fallbackMsg: String? = null
+                            if (!settings.preferUsbAoa) {
+                                fallbackMsg = "Using Wi-Fi HTTPS (USB AOA turned off in Settings)"
+                            } else if (rawAccessory == null) {
+                                fallbackMsg = "Using Wi-Fi HTTPS (no USB cable connected)"
+                            } else if (usbAccessory == null) {
+                                fallbackMsg = "Using Wi-Fi HTTPS (grant USB permission for wired speed)"
+                            } else if (payload.file.sizeBytes == null) {
+                                fallbackMsg = "Using Wi-Fi HTTPS (unknown file size for USB)"
+                            }
+
                             if (usbAccessory != null && payload.file.sizeBytes != null) {
                                 val usbRes = AoaTransport.sendFile(
                                     context = appContext,
@@ -186,38 +255,30 @@ class TransferQueue(
                                     paired = paired,
                                     file = payload.file,
                                     transferId = next.id,
-                                    onProgress = { sent, total ->
-                                        updateItem(next.id) {
-                                            if (it.status == QueueStatus.Sending) {
-                                                it.copy(bytesSent = sent, totalBytes = total)
-                                            } else {
-                                                it
-                                            }
-                                        }
-                                    },
+                                    onProgress = { sent, total -> reportProgress(sent, total) },
                                     onPfdOpened = { pfd -> activePfd = pfd }
                                 )
                                 activePfd = null
                                 if (usbRes.isSuccess) {
                                     usedUsb = true
                                     res = usbRes
+                                    fallbackMsg = null
+                                } else {
+                                    val reason = usbRes.exceptionOrNull()?.message?.take(60) ?: "USB unavailable"
+                                    fallbackMsg = "Switched to Wi-Fi HTTPS ($reason)"
+                                    lastSampleMs = System.currentTimeMillis()
+                                    lastSampleBytes = 0L
+                                    smoothedBps = 0.0
                                 }
                             }
                             if (res == null) {
+                                updateItem(next.id) { it.copy(fallbackReason = fallbackMsg) }
                                 res = TransferClient.sendFile(
                                     context = appContext,
                                     paired = paired,
                                     file = payload.file,
                                     transferId = next.id,
-                                    onProgress = { sent, total ->
-                                        updateItem(next.id) {
-                                            if (it.status == QueueStatus.Sending) {
-                                                it.copy(bytesSent = sent, totalBytes = total)
-                                            } else {
-                                                it
-                                            }
-                                        }
-                                    },
+                                    onProgress = { sent, total -> reportProgress(sent, total) },
                                     onCallCreated = { call -> activeCall = call }
                                 )
                             }
@@ -229,6 +290,8 @@ class TransferQueue(
                                         status = QueueStatus.Sent,
                                         bytesSent = uploaded.bytes,
                                         totalBytes = uploaded.bytes,
+                                        speedBytesPerSec = null,
+                                        etaSeconds = null,
                                         detail = "Delivered via $via as \"${uploaded.filename}\""
                                     )
                                 }

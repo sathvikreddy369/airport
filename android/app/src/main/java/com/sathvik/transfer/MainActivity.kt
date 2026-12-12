@@ -12,6 +12,7 @@ import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -75,7 +76,10 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : FragmentActivity() {
     private lateinit var queue: TransferQueue
@@ -142,6 +146,7 @@ class MainActivity : FragmentActivity() {
         pairedMacState.value = PairingStore.load(applicationContext)
         themeState.value = ThemeStore.load(applicationContext)
         appSettingsState.value = AppSettingsStore.load(applicationContext)
+        ReceivedFromMacStore.reconcileExpired(applicationContext, appSettingsState.value.receivedRetentionDays)
         if (appSettingsState.value.appLockEnabled) {
             isLockedState.value = true
         }
@@ -394,46 +399,180 @@ fun TransferScreen(
     var healthStatus by remember { mutableStateOf<String?>(null) }
     var healthIsError by remember { mutableStateOf(false) }
 
-    var outboxItems by remember { mutableStateOf<List<MacOutboxItem>>(emptyList()) }
+    var outboxItems by remember { mutableStateOf(ReceivedFromMacStore.load(context)) }
+    var archivedOutboxIds by remember { mutableStateOf(outboxItems.map { it.id }.toSet()) }
+    var dismissedOutboxIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var isLoadingOutbox by remember { mutableStateOf(false) }
+
+    fun applyRemoteOutbox(remote: List<MacOutboxItem>) {
+        val localHistory = ReceivedFromMacStore.load(context)
+        val visibleRemote = remote.filterNot { dismissedOutboxIds.contains(it.id) }
+        val remoteIds = visibleRemote.map { it.id }.toSet()
+        val archivedOnly = localHistory.filterNot { remoteIds.contains(it.id) || dismissedOutboxIds.contains(it.id) }
+        archivedOutboxIds = archivedOnly.map { it.id }.toSet()
+        outboxItems = visibleRemote + archivedOnly
+    }
     var outboxError by remember { mutableStateOf<String?>(null) }
     var failedDownloadIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var downloadingId by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    var downloadSpeedBps by remember { mutableStateOf<Long?>(null) }
+    var downloadEtaSec by remember { mutableStateOf<Long?>(null) }
+    var downloadFallbackReason by remember { mutableStateOf<String?>(null) }
 
     var showAddressDialog by remember { mutableStateOf(false) }
     var showTextDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showClearOutboxDialog by remember { mutableStateOf(false) }
     var reselectTargetId by remember { mutableStateOf<String?>(null) }
     var pendingSaveItem by remember { mutableStateOf<MacOutboxItem?>(null) }
+
+    suspend fun fetchOutboxPreferred(currentPaired: PairedMac, silent: Boolean = false): Result<List<MacOutboxItem>> {
+        val acc = if (appSettings.preferUsbAoa) {
+            AoaTransport.findAccessory(context)?.takeIf { AoaTransport.hasPermission(context, it) }
+        } else {
+            null
+        }
+        if (acc != null) {
+            val usbRes = AoaTransport.fetchOutbox(context, acc, currentPaired, nonBlocking = silent)
+            if (usbRes.isSuccess) return usbRes
+        }
+        return TransferClient.fetchOutbox(currentPaired)
+    }
+
+    LaunchedEffect(pairedMac, isShareMode, appSettings.preferUsbAoa, usbRefreshTick) {
+        val currentPaired = pairedMac ?: return@LaunchedEffect
+        if (isShareMode) return@LaunchedEffect
+        while (true) {
+            if (!isLoadingOutbox && downloadingId == null) {
+                fetchOutboxPreferred(currentPaired, silent = true).onSuccess { applyRemoteOutbox(it) }
+            }
+            delay(4_000L)
+        }
+    }
+
+    suspend fun downloadSingleOutboxItem(currentPaired: PairedMac, item: MacOutboxItem, explicitUri: Uri?): Result<DownloadedFileResult> {
+        var lastMs = System.currentTimeMillis()
+        var lastBytes = 0L
+        var smoothed = 0.0
+        val onProg: (Long, Long) -> Unit = { rec, tot ->
+            downloadProgress = rec to tot
+            val now = System.currentTimeMillis()
+            val dt = now - lastMs
+            if (dt >= 350L && rec >= lastBytes) {
+                val inst = ((rec - lastBytes) * 1000.0) / dt.toDouble()
+                smoothed = if (smoothed <= 0.0) inst else (0.35 * inst + 0.65 * smoothed)
+                lastMs = now
+                lastBytes = rec
+            }
+            if (smoothed > 1024.0) {
+                downloadSpeedBps = smoothed.toLong()
+                if (tot > rec) {
+                    downloadEtaSec = ((tot - rec) / smoothed).toLong().coerceAtLeast(1L)
+                }
+            }
+        }
+
+        val rawAcc = AoaTransport.findAccessory(context)
+        val usbAcc = if (appSettings.preferUsbAoa) {
+            rawAcc?.takeIf { AoaTransport.hasPermission(context, it) }
+        } else {
+            null
+        }
+        if (!appSettings.preferUsbAoa) {
+            downloadFallbackReason = "Using Wi-Fi HTTPS (USB AOA turned off in Settings)"
+        } else if (rawAcc == null) {
+            downloadFallbackReason = "Using Wi-Fi HTTPS (no USB cable connected)"
+        } else if (usbAcc == null) {
+            downloadFallbackReason = "Using Wi-Fi HTTPS (grant USB permission for wired speed)"
+        } else {
+            downloadFallbackReason = null
+            val usbRes = AoaTransport.downloadOutboxFile(
+                context = context,
+                accessory = usbAcc,
+                paired = currentPaired,
+                item = item,
+                saveDestination = appSettings.saveDestination,
+                explicitTargetUri = explicitUri,
+                onProgress = onProg
+            )
+            if (usbRes.isSuccess) return usbRes
+            val reason = usbRes.exceptionOrNull()?.message?.take(60) ?: "USB unavailable"
+            downloadFallbackReason = "Switched to Wi-Fi HTTPS ($reason)"
+            lastMs = System.currentTimeMillis()
+            lastBytes = 0L
+            smoothed = 0.0
+        }
+
+        return TransferClient.downloadOutboxFile(
+            context = context,
+            paired = currentPaired,
+            item = item,
+            saveDestination = appSettings.saveDestination,
+            explicitTargetUri = explicitUri,
+            onProgress = onProg
+        )
+    }
 
     fun startOutboxDownload(item: MacOutboxItem, explicitUri: Uri?) {
         val currentPaired = pairedMac ?: return
         downloadingId = item.id
         downloadProgress = 0L to item.bytes
+        downloadSpeedBps = null
+        downloadEtaSec = null
         outboxError = null
         scope.launch {
-            TransferClient.downloadOutboxFile(
-                context = context,
-                paired = currentPaired,
-                item = item,
-                saveDestination = appSettings.saveDestination,
-                explicitTargetUri = explicitUri,
-                onProgress = { r, t -> downloadProgress = r to t }
-            ).onSuccess { savedName ->
-                failedDownloadIds = failedDownloadIds - item.id
-                Toast.makeText(
-                    context,
-                    if (explicitUri != null) "Saved $savedName" else "Saved $savedName to ${appSettings.saveDestination.label}",
-                    Toast.LENGTH_SHORT
-                ).show()
-                TransferClient.fetchOutbox(currentPaired).onSuccess { outboxItems = it }
-            }.onFailure { err ->
-                failedDownloadIds = failedDownloadIds + item.id
-                outboxError = "Transfer failed: ${err.message ?: "Download failed"}"
+            downloadSingleOutboxItem(currentPaired, item, explicitUri)
+                .onSuccess { result ->
+                    failedDownloadIds = failedDownloadIds - item.id
+                    ReceivedFromMacStore.recordReceived(context, item.copy(delivered = true), savedUri = result.savedUri)
+                    Toast.makeText(
+                        context,
+                        if (explicitUri != null) "Saved ${result.filename}" else "Saved ${result.filename} to ${appSettings.saveDestination.label}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    fetchOutboxPreferred(currentPaired, silent = true).onSuccess { applyRemoteOutbox(it) }
+                }
+                .onFailure { err ->
+                    failedDownloadIds = failedDownloadIds + item.id
+                    outboxError = "Transfer failed: ${err.message ?: "Download failed"}"
+                }
+            downloadingId = null
+            downloadProgress = null
+            downloadSpeedBps = null
+            downloadEtaSec = null
+        }
+    }
+
+    fun startDownloadAll(itemsToGet: List<MacOutboxItem>) {
+        val currentPaired = pairedMac ?: return
+        if (itemsToGet.isEmpty()) return
+        scope.launch {
+            var savedCount = 0
+            for (item in itemsToGet) {
+                downloadingId = item.id
+                downloadProgress = 0L to item.bytes
+                downloadSpeedBps = null
+                downloadEtaSec = null
+                outboxError = null
+                val res = downloadSingleOutboxItem(currentPaired, item, null)
+                res.onSuccess { result ->
+                    savedCount++
+                    failedDownloadIds = failedDownloadIds - item.id
+                    ReceivedFromMacStore.recordReceived(context, item.copy(delivered = true), savedUri = result.savedUri)
+                }.onFailure { err ->
+                    failedDownloadIds = failedDownloadIds + item.id
+                    outboxError = "Transfer failed: ${err.message ?: "Download failed"}"
+                }
             }
             downloadingId = null
             downloadProgress = null
+            downloadSpeedBps = null
+            downloadEtaSec = null
+            fetchOutboxPreferred(currentPaired, silent = true).onSuccess { applyRemoteOutbox(it) }
+            if (savedCount > 0) {
+                Toast.makeText(context, "Saved $savedCount file(s)", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -477,6 +616,21 @@ fun TransferScreen(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) queue.enqueueFiles(uris)
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            scope.launch {
+                val files = collectTreeFiles(context, treeUri)
+                if (files.isEmpty()) {
+                    Toast.makeText(context, "Selected folder has no files", Toast.LENGTH_SHORT).show()
+                } else {
+                    queue.enqueueFolderFiles(files)
+                }
+            }
+        }
     }
 
     val reselectPicker = rememberLauncherForActivityResult(
@@ -812,6 +966,20 @@ fun TransferScreen(
                                 }
                                 FilledTonalButton(
                                     onClick = {
+                                        onSuppressRelock()
+                                        folderPicker.launch(null)
+                                    },
+                                    modifier = Modifier.weight(1f).height(46.dp)
+                                ) {
+                                    Text("Send folder", maxLines = 1)
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
                                         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         val clipText = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
                                         if (clipText.isNullOrBlank()) {
@@ -820,16 +988,16 @@ fun TransferScreen(
                                             queue.enqueueText(clipText)
                                         }
                                     },
-                                    modifier = Modifier.weight(1f).height(46.dp)
+                                    modifier = Modifier.weight(1f).height(42.dp)
                                 ) {
                                     Text("Paste & send", maxLines = 1)
                                 }
-                            }
-                            OutlinedButton(
-                                onClick = { showTextDialog = true },
-                                modifier = Modifier.fillMaxWidth().height(42.dp)
-                            ) {
-                                Text("Compose text or link", maxLines = 1)
+                                OutlinedButton(
+                                    onClick = { showTextDialog = true },
+                                    modifier = Modifier.weight(1f).height(42.dp)
+                                ) {
+                                    Text("Compose text", maxLines = 1)
+                                }
                             }
                             if (bleStatus != null) {
                                 StatusBanner(text = bleStatus!!, isError = bleIsError)
@@ -850,20 +1018,41 @@ fun TransferScreen(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text("From Mac", style = MaterialTheme.typography.titleSmall)
-                                TextButton(
-                                    onClick = {
-                                        isLoadingOutbox = true
-                                        outboxError = null
-                                        scope.launch {
-                                            TransferClient.fetchOutbox(pairedMac)
-                                                .onSuccess { outboxItems = it }
-                                                .onFailure { outboxError = it.message ?: "Failed to fetch" }
-                                            isLoadingOutbox = false
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    val downloadableFiles = outboxItems.filter {
+                                        it.type == "file" && !archivedOutboxIds.contains(it.id)
+                                    }
+                                    if (downloadableFiles.size > 1 && appSettings.saveDestination != SaveDestination.AskEveryTime) {
+                                        TextButton(
+                                            onClick = { startDownloadAll(downloadableFiles) },
+                                            enabled = downloadingId == null
+                                        ) {
+                                            Text("Download All")
                                         }
-                                    },
-                                    enabled = !isLoadingOutbox
-                                ) {
-                                    Text(if (isLoadingOutbox) "Checking…" else "Check Mac")
+                                    }
+                                    if (outboxItems.isNotEmpty()) {
+                                        TextButton(
+                                            onClick = { showClearOutboxDialog = true }
+                                        ) {
+                                            Text("Clear")
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            dismissedOutboxIds = emptySet()
+                                            isLoadingOutbox = true
+                                            outboxError = null
+                                            scope.launch {
+                                                fetchOutboxPreferred(pairedMac, silent = false)
+                                                    .onSuccess { applyRemoteOutbox(it) }
+                                                    .onFailure { outboxError = it.message ?: "Failed to fetch" }
+                                                isLoadingOutbox = false
+                                            }
+                                        },
+                                        enabled = !isLoadingOutbox
+                                    ) {
+                                        Text(if (isLoadingOutbox) "Checking…" else "Check Mac")
+                                    }
                                 }
                             }
                             if (outboxError != null) {
@@ -884,7 +1073,7 @@ fun TransferScreen(
                                     ) {
                                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                             Text(
-                                                text = item.filename ?: item.text.orEmpty(),
+                                                text = item.relativePath ?: item.filename ?: item.text.orEmpty(),
                                                 style = MaterialTheme.typography.bodyMedium,
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
@@ -905,39 +1094,68 @@ fun TransferScreen(
                                                     progress = { frac },
                                                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
                                                 )
+                                                Text(
+                                                    text = formatProgressMetrics(context, rec, tot, downloadSpeedBps, downloadEtaSec),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                if (downloadFallbackReason != null) {
+                                                    Text(
+                                                        text = downloadFallbackReason!!,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
                                             }
                                         }
                                         if (item.type == "file") {
-                                            val failedBefore = failedDownloadIds.contains(item.id)
-                                            OutlinedButton(
-                                                onClick = {
-                                                    if (appSettings.saveDestination == SaveDestination.AskEveryTime) {
-                                                        pendingSaveItem = item
-                                                        onSuppressRelock()
-                                                        createDocLauncher.launch(item.filename ?: "mac-file")
-                                                    } else {
-                                                        startOutboxDownload(item, null)
-                                                    }
-                                                },
-                                                enabled = downloadingId == null
-                                            ) {
+                                            val isArchivedOnly = archivedOutboxIds.contains(item.id)
+                                            if (isArchivedOnly) {
                                                 Text(
-                                                    when {
-                                                        downloadingId == item.id -> "Saving…"
-                                                        failedBefore -> "Download Again"
-                                                        else -> "Download"
-                                                    }
+                                                    text = "Saved",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color(0xFF22C55E),
                                                 )
+                                            } else {
+                                                val failedBefore = failedDownloadIds.contains(item.id)
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        if (appSettings.saveDestination == SaveDestination.AskEveryTime) {
+                                                            pendingSaveItem = item
+                                                            onSuppressRelock()
+                                                            createDocLauncher.launch(item.filename ?: "mac-file")
+                                                        } else {
+                                                            startOutboxDownload(item, null)
+                                                        }
+                                                    },
+                                                    enabled = downloadingId == null
+                                                ) {
+                                                    Text(
+                                                        when {
+                                                            downloadingId == item.id -> "Saving…"
+                                                            failedBefore -> "Download Again"
+                                                            else -> "Download"
+                                                        }
+                                                    )
+                                                }
                                             }
                                         } else {
                                             OutlinedButton(
                                                 onClick = {
                                                     val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                                     cb.setPrimaryClip(ClipData.newPlainText("Transfer", item.text.orEmpty()))
+                                                    ReceivedFromMacStore.recordReceived(context, item.copy(delivered = true))
                                                     Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
                                                     scope.launch {
-                                                        TransferClient.ackOutboxItem(pairedMac, item.id)
-                                                        TransferClient.fetchOutbox(pairedMac).onSuccess { outboxItems = it }
+                                                        val acc = if (appSettings.preferUsbAoa) {
+                                                            AoaTransport.findAccessory(context)?.takeIf { AoaTransport.hasPermission(context, it) }
+                                                        } else null
+                                                        if (acc != null) {
+                                                            AoaTransport.ackOutboxItem(context, acc, pairedMac, item.id)
+                                                        } else {
+                                                            TransferClient.ackOutboxItem(pairedMac, item.id)
+                                                        }
+                                                        fetchOutboxPreferred(pairedMac, silent = true).onSuccess { applyRemoteOutbox(it) }
                                                     }
                                                 }
                                             ) {
@@ -988,6 +1206,50 @@ fun TransferScreen(
                 }
             }
         }
+    }
+
+    if (showClearOutboxDialog) {
+        AlertDialog(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            onDismissRequest = { showClearOutboxDialog = false },
+            title = { Text("Clear From Mac?") },
+            text = {
+                Text(
+                    "Clear items from your phone's From Mac list, or also delete files downloaded by Airport from Downloads.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        dismissedOutboxIds = dismissedOutboxIds + outboxItems.map { it.id }
+                        val deleted = ReceivedFromMacStore.clearAndDeleteFiles(context)
+                        outboxItems = emptyList()
+                        archivedOutboxIds = emptySet()
+                        showClearOutboxDialog = false
+                        Toast.makeText(
+                            context,
+                            if (deleted > 0) "Cleared list & deleted $deleted file(s)" else "Cleared From Mac list",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                ) { Text("Clear & Delete") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { showClearOutboxDialog = false }) { Text("Cancel") }
+                    OutlinedButton(
+                        onClick = {
+                            dismissedOutboxIds = dismissedOutboxIds + outboxItems.map { it.id }
+                            ReceivedFromMacStore.clear(context)
+                            outboxItems = emptyList()
+                            archivedOutboxIds = emptySet()
+                            showClearOutboxDialog = false
+                        }
+                    ) { Text("Clear List Only") }
+                }
+            }
+        )
     }
 
     if (showAddressDialog && pairedMac != null) {
@@ -1105,12 +1367,19 @@ private fun QueueItemCard(
                     val progress = (item.bytesSent.toFloat() / total.toFloat()).coerceIn(0f, 1f)
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                     Text(
-                        text = "${Formatter.formatFileSize(context, item.bytesSent)} / ${Formatter.formatFileSize(context, total)}",
+                        text = formatProgressMetrics(context, item.bytesSent, total, item.speedBytesPerSec, item.etaSeconds),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                if (item.fallbackReason != null) {
+                    Text(
+                        text = item.fallbackReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -1209,6 +1478,25 @@ private fun SettingsDialog(
                     }
                 }
 
+                Text("Auto-delete downloaded Mac files", style = MaterialTheme.typography.titleSmall)
+                listOf(
+                    0 to "Never",
+                    1 to "After 1 day",
+                    7 to "After 7 days",
+                    30 to "After 30 days",
+                ).forEach { (days, label) ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        RadioButton(
+                            selected = appSettings.receivedRetentionDays == days,
+                            onClick = { onAppSettingsChanged(appSettings.copy(receivedRetentionDays = days)) }
+                        )
+                        Text(label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
                 Text("Transfers", style = MaterialTheme.typography.titleSmall)
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1256,7 +1544,7 @@ private fun SettingsDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("App Lock", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Require fingerprint, face, or screen lock to open Transfer",
+                            "Require fingerprint, face, or screen lock to open Airport",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1392,4 +1680,67 @@ private fun StatusBanner(text: String, isError: Boolean) {
             modifier = Modifier.padding(10.dp)
         )
     }
+}
+
+private fun formatProgressMetrics(
+    context: Context,
+    sent: Long,
+    total: Long,
+    speedBps: Long?,
+    etaSeconds: Long?,
+): String {
+    val base = "${Formatter.formatFileSize(context, sent)} / ${Formatter.formatFileSize(context, total)}"
+    val speedStr = speedBps?.let { "${Formatter.formatFileSize(context, it)}/s" }
+    val etaStr = etaSeconds?.let { sec ->
+        when {
+            sec < 60L -> "${sec}s left"
+            sec < 3600L -> "${sec / 60}m ${sec % 60}s left"
+            else -> "${sec / 3600}h ${(sec % 3600) / 60}m left"
+        }
+    }
+    return listOfNotNull(base, speedStr, etaStr).joinToString(" · ")
+}
+
+private suspend fun collectTreeFiles(context: Context, treeUri: Uri): List<PickedFile> = withContext(Dispatchers.IO) {
+    val result = mutableListOf<PickedFile>()
+    val resolver = context.contentResolver
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    val rootName = rootDocId.substringAfterLast('/').substringAfterLast(':').ifBlank { "Folder" }
+
+    fun walk(parentDocId: String, prefix: String) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        resolver.query(
+            childrenUri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+            ),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            while (cursor.moveToNext()) {
+                val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+                val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: "item"
+                val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else ""
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    walk(docId, rel)
+                } else {
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).takeIf { it >= 0L } else null
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    result.add(PickedFile(uri = docUri, name = name, sizeBytes = size, relativePath = rel))
+                }
+            }
+        }
+    }
+
+    walk(rootDocId, rootName)
+    result
 }

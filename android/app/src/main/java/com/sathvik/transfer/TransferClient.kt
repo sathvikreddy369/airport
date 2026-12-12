@@ -42,6 +42,7 @@ data class PickedFile(
     val uri: Uri,
     val name: String,
     val sizeBytes: Long?,
+    val relativePath: String? = null,
 )
 
 data class UploadResult(
@@ -56,6 +57,12 @@ data class MacOutboxItem(
     val text: String?,
     val bytes: Long,
     val delivered: Boolean,
+    val relativePath: String? = null,
+)
+
+data class DownloadedFileResult(
+    val filename: String,
+    val savedUri: String?,
 )
 
 object TransferClient {
@@ -218,6 +225,10 @@ object TransferClient {
         if (!transferId.isNullOrBlank()) {
             requestBuilder.header("X-Transfer-Id", transferId)
         }
+        if (!file.relativePath.isNullOrBlank()) {
+            val encodedRel = URLEncoder.encode(file.relativePath, "UTF-8").replace("+", "%20")
+            requestBuilder.header("X-Relative-Path", encodedRel)
+        }
         val request = requestBuilder.post(body).build()
 
         val call = client.newCall(request)
@@ -281,6 +292,7 @@ object TransferClient {
                                 text = obj.optString("text").takeIf { it.isNotEmpty() && it != "null" },
                                 bytes = obj.optLong("bytes", 0L),
                                 delivered = obj.optBoolean("delivered", false),
+                                relativePath = obj.optString("relativePath").takeIf { it.isNotEmpty() && it != "null" },
                             )
                         )
                     }
@@ -299,7 +311,7 @@ object TransferClient {
         saveDestination: SaveDestination = SaveDestination.DownloadsTransfer,
         explicitTargetUri: Uri? = null,
         onProgress: (Long, Long) -> Unit,
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<DownloadedFileResult> = withContext(Dispatchers.IO) {
         val baseUrl = paired.baseUrl()
         val client = PinnedTls.clientFor(paired.fingerprint256)
         val request = Request.Builder()
@@ -310,6 +322,7 @@ object TransferClient {
 
         val name = item.filename ?: "mac-file-${System.currentTimeMillis()}"
         try {
+            var recordedUri: String? = null
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     return@withContext Result.failure(IOException("Download failed (HTTP ${response.code})"))
@@ -320,11 +333,17 @@ object TransferClient {
                 val resolver = context.contentResolver
                 val isMediaStore = explicitTargetUri == null
                 val uri = explicitTargetUri ?: run {
-                    val relDir = if (saveDestination == SaveDestination.DownloadsRoot) {
+                    val baseRelDir = if (saveDestination == SaveDestination.DownloadsRoot) {
                         Environment.DIRECTORY_DOWNLOADS
                     } else {
                         "${Environment.DIRECTORY_DOWNLOADS}/Transfer"
                     }
+                    val subDir = item.relativePath
+                        ?.split("/")
+                        ?.dropLast(1)
+                        ?.filter { it.isNotBlank() && it != "." && it != ".." }
+                        ?.joinToString("/")
+                    val relDir = if (!subDir.isNullOrEmpty()) "$baseRelDir/$subDir" else baseRelDir
                     val values = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, name)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -335,6 +354,7 @@ object TransferClient {
                     resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                         ?: return@withContext Result.failure(IOException("Could not create file in Downloads"))
                 }
+                if (isMediaStore) recordedUri = uri.toString()
 
                 try {
                     resolver.openOutputStream(uri)?.use { out ->
@@ -370,7 +390,7 @@ object TransferClient {
                 }
             }
             ackOutboxItem(paired, item.id)
-            Result.success(name)
+            Result.success(DownloadedFileResult(filename = name, savedUri = recordedUri))
         } catch (e: Exception) {
             Result.failure(IOException(formatNetworkError(baseUrl, e), e))
         }

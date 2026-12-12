@@ -23,7 +23,7 @@
   <tr>
     <td align="center" width="64%">
       <img src="docs/images/mac-airport.png" alt="Airport Mac app showing Ready to receive status, USB and BLE running, drop zone, and incoming history" width="100%" /><br />
-      <sub><strong>1. Mac (`Airport.app`):</strong> On-demand receiver showing <em>Ready to receive</em>, file drop zone, <em>Choose Files…</em>, and <em>Send Clipboard</em> (IP and device label redacted).</sub>
+      <sub><strong>1. Mac (`Airport.app`):</strong> On-demand receiver showing <em>Ready to receive</em>, file/folder drop zone, <em>Choose Files…</em>, <em>Choose Folder…</em>, <em>Send Clipboard</em>, and auto-copied incoming items (IP and device model redacted).</sub>
     </td>
     <td align="center" width="36%">
       <img src="docs/images/android-main.png" alt="Airport Android app in AMOLED black showing Mac Paired, USB Ready, Send to Mac, and From Mac" width="100%" /><br />
@@ -53,11 +53,11 @@ flowchart LR
    ./mac-app/build.sh
    ```
    Output: `mac-app/build/Airport.app` (ad-hoc signed for local use; see [Build and Release](docs/BUILD_AND_RELEASE.md)).
-2. **Build and install the Android debug APK** (no prebuilt GitHub Releases exist; `app-release-unsigned.apk` requires a signing key before installation):
+2. **Build and install the Android APK** (`app-release.apk` is R8-minified to ~2.2 MB using the local debug keystore for easy updates; see [Build and Release](docs/BUILD_AND_RELEASE.md)):
    ```bash
    cd android
-   ./gradlew assembleDebug
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   ./gradlew assembleRelease
+   adb install -r app/build/outputs/apk/release/app-release.apk
    ```
 3. **Open Airport on Mac:** Double-click `mac-app/build/Airport.app` in Finder and wait for **Ready to receive**.
 4. **Pair your phone:** In `Airport.app`, open **Settings… → New Pairing QR**. On Android, open **Airport**, tap **Scan Pairing QR**, and scan the code.
@@ -67,25 +67,26 @@ flowchart LR
 
 ## Usage Walkthroughs
 
-### Send a file from Android over USB (Wi-Fi off)
+### Send files or a folder from Android over USB (Wi-Fi off)
 1. Open `Airport.app` on your Mac and wait for **Ready to receive**.
 2. Connect your phone with a data-capable USB-C cable and grant the Android USB accessory prompt if shown.
-3. On Android, tap **Send files** (or **Share → Airport**). Airport automatically uses **USB AOA** when wired and permitted, showing `Delivered via USB`.
+3. On Android, tap **Send files**, **Send folder**, or **Share → Airport**. Airport automatically uses **USB AOA** when wired and permitted, showing live speed, ETA, and `Delivered via USB` (or a plain-language reason if it fell back to Wi-Fi HTTPS).
 
 ### Send both ways over hotspot HTTPS
 1. Connect your Mac to your phone's hotspot (or the same local Wi-Fi network) and open `Airport.app`.
-2. **Phone → Mac:** Tap **Send files** or **Share → Airport** on Android. If your Mac's LAN IP changed, tap **Address** in **Mac Paired** to update it without re-pairing.
-3. **Mac → Phone:** Drag files into `Airport.app` or click **Choose Files…**.
+2. **Phone → Mac:** Tap **Send files**, **Send folder**, or **Share → Airport** on Android. If your Mac's LAN IP changed, tap **Address** in **Mac Paired** to update it without re-pairing.
+3. **Mac → Phone:** Drag files or folders into `Airport.app`, or click **Choose Files…** / **Choose Folder…**.
 
 ### Send a link ready for `⌘V` on the Mac
 1. Ensure `Airport.app` is open (**Auto-copy incoming text** is enabled by default in **Settings…**).
-2. On Android, tap **Paste & send**, **Compose text or link**, or **Share → Airport** from a browser.
+2. On Android, tap **Paste & send**, **Compose text**, or **Share → Airport** from a browser.
 3. Once authenticated delivery finishes, paste immediately on the Mac with `⌘V` (or use the inbox row's **Copy** button if auto-copy is disabled).
 
 ### Mac → Android (**From Mac**)
-1. Drop files into `Airport.app`, click **Choose Files…**, or click **Send Clipboard**. The item appears on Mac as **Waiting for phone**.
-2. On Android, open **Airport** and tap **Check Mac** in the **From Mac** card.
-3. Tap **Download** (or **Copy** for text). Once Android finishes saving and sends `POST /v1/outbox/{id}/ack`, the Mac item updates to **Delivered**.
+1. Drop files/folders into `Airport.app`, click **Choose Files…** / **Choose Folder…**, or click **Send Clipboard**. Items appear on Mac as **Waiting for phone**.
+2. On Android, **From Mac** refreshes automatically every 4 seconds while open (or tap **Check Mac**), preferring **USB AOA** when wired and falling back to HTTPS.
+3. Tap **Download**, **Download All**, or **Copy** (for text). Once Android finishes saving (preserving folder subfolders under `Downloads/Transfer/`), it sends an acknowledgment and the Mac updates to **Delivered**.
+4. Downloaded/copied items remain visible on Android even after clicking **Clear Delivered** on the Mac; tap **Clear** on Android to **Clear & Delete** downloaded files or **Clear List Only**.
 
 ### When the Mac app must be open & retrying failures
 - `Airport.app` must be open (and the Mac awake, or locked-but-awake for BLE text) to receive transfers or serve **From Mac**.
@@ -97,7 +98,7 @@ flowchart LR
 
 | Transport | Direction | Supported Data | Prerequisites | Configured Limit | Tested / Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **USB AOA** | Phone → Mac | Files, UTF-8 text/links | Data USB-C cable, USB permission on Android, `libusb` on Mac | `10 GiB` / file (`1 MiB` text) | Verified on Android ↔ Mac with a 50 MB PDF on earlier baseline; **Mac → Phone over USB is not implemented**. |
+| **USB AOA** | Phone ↔ Mac | Files, folders (`relativePath`), UTF-8 text/links | Data USB-C cable, USB permission on Android, `libusb` on Mac | `10 GiB` / file (`1 MiB` text) | Phone → Mac verified on Android ↔ Mac with a 50 MB PDF; Mac → Phone `TRN1` outbox pull (`kind = 3, 4, 5`) implemented & compiled. |
 | **Pinned HTTPS** | Phone ↔ Mac | Files, UTF-8 text/links | Mac & phone on hotspot/LAN, QR pairing | `10 GiB` / file (4 concurrent uploads) | Loopback Swift benchmark: **4.10 GiB** (`4,404,019,200` B) at **537.1 MB/s**, **26.1 MB** peak RSS, SHA-256 matched (`0` partials). *Loopback HTTPS speed is not phone-to-Mac Wi-Fi speed.* |
 | **Bluetooth LE** | Phone → Mac | UTF-8 text/links | Bluetooth enabled, Mac awake or locked-awake | `1 MiB` text | Verified on Android ↔ Mac while locked & awake; fails when Mac sleeps. |
 | **BLE Images *(Experimental)*** | Phone → Mac | Small images (`BLI1`) | Bluetooth enabled, explicit manual send | `1.5 MiB` (`1,500,000` B) | Verified in Swift/Node protocol tests; too slow in practice compared to USB or HTTPS. |

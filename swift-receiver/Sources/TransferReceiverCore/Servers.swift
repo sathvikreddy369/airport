@@ -345,13 +345,15 @@ public func buildHttpsRouter(hub: ReceiverHub) -> Router<BasicRequestContext> {
         }
 
         let rawFilename = request.headers[HTTPField.Name("X-Filename")!]
+        let rawRelativePath = request.headers[HTTPField.Name("X-Relative-Path")!]
         let writer: ValidatedFileWriter
         do {
             writer = try ValidatedFileWriter(
                 receiveDir: hub.receiveDir,
                 rawFilename: rawFilename,
                 declaredLength: declaredLength,
-                maxBytes: hub.maxBytes
+                maxBytes: hub.maxBytes,
+                relativePath: rawRelativePath
             )
         } catch let err as FilePipelineError {
             if case .payloadTooLarge = err {
@@ -374,7 +376,8 @@ public func buildHttpsRouter(hub: ReceiverHub) -> Router<BasicRequestContext> {
                 filePath: saved.path,
                 bytes: saved.bytes,
                 deviceName: device.deviceName,
-                clientTransferId: xTransferId
+                clientTransferId: xTransferId,
+                relativePath: writer.relativePath
             )
             return jsonResponse(.created, [
                 "ok": true,
@@ -662,10 +665,12 @@ public func buildUiRouter(hub: ReceiverHub) -> Router<BasicRequestContext> {
             try FileManager.default.createDirectory(atPath: hub.outboxStore.outboxFilesDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let tempPath = (hub.outboxStore.outboxFilesDir as NSString).appendingPathComponent(".tmp-\(UUID().uuidString)")
             try FileManager.default.copyItem(atPath: resolved, toPath: tempPath)
+            let relPath = sanitizeRelativePath(body["relativePath"] as? String)
             let item = try hub.outboxStore.addFile(
                 filename: (resolved as NSString).lastPathComponent,
                 tempFilePath: tempPath,
-                bytes: size
+                bytes: size,
+                relativePath: relPath
             )
             return jsonResponse(.created, ["ok": true, "id": item.id, "filename": item.filename ?? "file", "bytes": size])
         } catch {
